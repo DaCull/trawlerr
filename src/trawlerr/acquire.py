@@ -323,16 +323,25 @@ class Acquirer:
                 failures.append(f"{cand.username}: {why}")
                 continue
             progress("downloaded; registering")
+            stored = {}  # the title and artist the store ends up with, to find the song by
+
+            def tags_for(own, stored=stored):
+                pairs = rec.tags() if rec.mbid else unidentified_tags(rec, own)
+                given = dict(pairs)
+                stored["title"] = given.get("title") or (own.get("title") or [rec.title])[0]
+                stored["artist"] = given.get("artist") or " & ".join(own.get("artist") or []) or rec.artist
+                return pairs
+
             try:
                 with self._timed(timings, "register"):
-                    self.library.register(path, rec.tags() if rec.mbid else lambda own: unidentified_tags(rec, own))
+                    self.library.register(path, tags_for)
             except RuntimeError as e:  # musefs couldn't read it: a broken or fake file
                 log.warning("unusable download from %s: %s", cand.username, e)
                 failures.append(f"{cand.username}: the file isn't readable audio (deleted)")
                 self._discard(path)
                 continue
             with self._timed(timings, "scan"):
-                song = self._scan_and_find(rec)
+                song = self._scan_and_find(rec, stored.get("title"), stored.get("artist"))
             return Result(
                 "fetched",
                 "",
@@ -469,21 +478,31 @@ class Acquirer:
         except OSError:
             pass
 
-    def _song_id(self, rec):
+    def _song_id(self, rec, title=None, artist=None):
+        # the stored title first: a file whose own tags were kept ("Song") isn't
+        # found under the requested "Song (Single Version)"
+        tries = [(title, artist or rec.artist)] if title else []
+        tries.append((rec.title, rec.artist))
+        # owned as plain "Song", unless the brackets name a version ("(Live)", a remix)
+        if not set(norm(rec.title).split()) & matcher.VARIANT_WORDS:
+            tries.append((bare_title_keep_case(rec.title), rec.artist))
         try:
-            return self.navidrome.find_song(rec.title, rec.artist, rec.mbid)
+            for t, a in dict.fromkeys(tries):
+                song = self.navidrome.find_song(t, a, rec.mbid)
+                if song:
+                    return song
         except Exception as e:  # noqa: BLE001 - the ID is a convenience, not essential
             log.info("Navidrome lookup failed: %s", e)
-            return None
+        return None
 
-    def _scan_and_find(self, rec):
+    def _scan_and_find(self, rec, title=None, artist=None):
         for _ in range(3):
             with self._scan_lock:
                 try:
                     self.navidrome.scan()
                 except Exception as e:  # noqa: BLE001
                     log.warning("Navidrome scan failed: %s", e)
-            song = self._song_id(rec)
+            song = self._song_id(rec, title, artist)
             if song:
                 return song
             self.sleep(10)
