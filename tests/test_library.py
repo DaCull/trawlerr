@@ -84,3 +84,64 @@ def test_live_album_doesnt_pass_for_the_studio_song(tmp_path):
     )
     lib2 = MusefsLibrary(LibConfig(loose_db=str(tmp_path / "none.db"), other_dbs=[db2]))
     assert lib2.find("The Example Band", "Night Drive").how == "name"
+
+
+def test_find_falls_back_to_the_plain_title_unless_a_version_is_asked(tmp_path):
+    l = lib(
+        tmp_path,
+        [
+            ("/m/a.flac", {"title": "The Entertainer", "artist": "Scott Joplin"}),
+            ("/m/b.flac", {"title": "Solace (Single Version)", "artist": "Scott Joplin"}),
+            ("/m/c.flac", {"title": "Solace", "artist": "Scott Joplin"}),
+        ],
+    )
+    hit = l.find("Scott Joplin", "The Entertainer (Single Version)")
+    assert hit.path == "/m/a.flac" and hit.title == "The Entertainer" and hit.artist == "Scott Joplin"
+    assert l.find("Scott Joplin", "The Entertainer (feat. Somebody)").path == "/m/a.flac"
+    assert l.find("Scott Joplin", "The Entertainer (Live)") is None
+    assert l.find("Scott Joplin", "The Entertainer (Radio Edit)") is None
+    assert l.find("Scott Joplin", "The Entertainer (Someone Remix)") is None
+    # the full title wins over the plain one
+    assert l.find("Scott Joplin", "Solace (Single Version)").path == "/m/b.flac"
+
+
+def test_register_waits_out_a_locked_store(tmp_path, monkeypatch):
+    from trawlerr import library
+
+    l = lib(tmp_path, [])
+    calls, slept = [], []
+
+    def flaky(*a):
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("musefs: scanning x: database is locked: Error code 5")
+        return 7
+
+    monkeypatch.setattr(l, "_register", flaky)
+    monkeypatch.setattr(library.time, "sleep", slept.append)
+    assert l.register("/dl/x.flac", []) == 7
+    assert len(calls) == 3 and slept == [5, 10]
+
+    def broken(*a):
+        raise RuntimeError("musefs did not ingest /dl/x.flac")
+
+    monkeypatch.setattr(l, "_register", broken)
+    try:
+        l.register("/dl/x.flac", [])
+        raise AssertionError("other errors aren't retried")
+    except RuntimeError as e:
+        assert "did not ingest" in str(e)
+
+
+def test_navidrome_find_song_tolerates_artist_spelling():
+    from trawlerr.navidrome import Navidrome
+
+    nav = Navidrome.__new__(Navidrome)
+    songs = [
+        {"id": "nd-1", "title": "Night Drive", "artist": "Example Band • Guest Singer", "displayArtist": ""},
+        {"id": "nd-2", "title": "Night Drive (Live)", "artist": "Example Band"},
+    ]
+    nav._call = lambda *a, **kw: {"searchResult3": {"song": songs}}
+    assert nav.find_song("Night Drive", "Example Band & Guest Singer") == "nd-1"
+    assert nav.find_song("Night Drive", "Example Band") == "nd-1"
+    assert nav.find_song("Night Drive", "Other Band") is None
