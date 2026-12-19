@@ -46,8 +46,10 @@ class App:
         """Is this recording already playable, and which recording is it? Downloads
         nothing: what a requester uses to plan before fetching."""
         from .acquire import info_of
+        from .matcher import tidy_title
         from .musicbrainz import Recording
 
+        title = tidy_title(title) if title else title
         rec = self.mb.identify(artist, title, mbid, length, album, isrc)
         a, t, m = (rec.artist, rec.display_title, rec.mbid) if rec else (artist, title, None)
         owned = self.library.find(a or "", t or "", m)
