@@ -42,23 +42,21 @@ class App:
             for r in self.mb.alternatives(artist, title, limit=limit, album=album)
         ]
 
-    def check(self, artist=None, title=None, mbid=None):
-        """Is this recording already playable? Doesn't download anything."""
-        rec = self.mb.identify(artist, title, mbid)
+    def check(self, artist=None, title=None, mbid=None, isrc=None, length=None, album=None):
+        """Is this recording already playable, and which recording is it? Downloads
+        nothing: what a requester uses to plan before fetching."""
+        from .acquire import info_of
+        from .musicbrainz import Recording
+
+        rec = self.mb.identify(artist, title, mbid, length, album, isrc)
         a, t, m = (rec.artist, rec.display_title, rec.mbid) if rec else (artist, title, None)
         owned = self.library.find(a or "", t or "", m)
         if owned is None and rec and artist and title:
             owned = self.library.find(artist, title)
         out = {"in_library": bool(owned)}
         if rec:
-            out["recording"] = {
-                "mbid": rec.mbid,
-                "artist": rec.artist,
-                "title": rec.title,
-                "album": rec.album,
-                "length": rec.length_s,
-            }
+            out["recording"] = info_of(rec)
         if owned:
             out["matched_by"] = owned.how
-            out["navidrome_id"] = self.acquirer._song_id(rec) if rec else None
+            out["navidrome_id"] = self.acquirer._song_id(rec or Recording(None, title or "", artist or ""))
         return out

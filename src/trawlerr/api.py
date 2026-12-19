@@ -67,7 +67,11 @@ def make_handler(app):
                     return self._send(200, job) if job else self._send(404, {"error": "no such request"})
                 if method == "GET" and path == "/api/v1/library/check":
                     q = {k: v[0] for k, v in query.items()}
-                    return self._send(200, app.check(q.get("artist"), q.get("title"), q.get("mbid")))
+                    length = float(q["length"]) if q.get("length") else None
+                    found = app.check(
+                        q.get("artist"), q.get("title"), q.get("mbid"), q.get("isrc"), length, q.get("album")
+                    )
+                    return self._send(200, found)
                 if method == "GET" and path == "/api/v1/recordings":
                     q = {k: v[0] for k, v in query.items()}
                     if not (q.get("artist") and q.get("title")):

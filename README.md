@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.2, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.3, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -69,11 +69,11 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/v1/health` | `{"status": "ok", "version": ...}` |
-| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "tracks": [{"artist", "title", "mbid"?, "album"?, "length"?, "review"?}]}` (each track needs an `mbid`, or an `artist` and `title`). Returns `202 {"id": ...}`. |
+| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "tracks": [{"artist", "title", "mbid"?, "isrc"?, "album"?, "length"?, "review"?}]}` (each track needs an `mbid`, an `isrc`, or an `artist` and `title`; an ISRC, as in streaming-service exports, finds the exact recording). Returns `202 {"id": ...}`. |
 | `GET /api/v1/requests/{id}` | Status: `done` (all finished), `settled` (nothing left for trawlerr to do), `needs_review` (track numbers), `progress`; per track `n`, `state` (`queued`, `working`, `awaiting_review`, `in_library`, `fetched`, `not_found`, `failed`, `expired`, `cancelled`), `reason`, `navidrome_id`, `recording` (with `identified` and `version`), `source`, `timings`, and `review` while awaiting review. |
 | `POST /api/v1/requests/{id}/tracks/{n}` | A decision for one track (see above). |
 | `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |
-| `GET /api/v1/library/check?artist=&title=` or `?mbid=` | Is it already playable? Downloads nothing. |
+| `GET /api/v1/library/check?artist=&title=&album=&length=&isrc=&mbid=` | Which recording is it (`recording`, with `identified_by`: mbid, isrc or name) and is it already playable (`in_library`, `navidrome_id`)? Downloads nothing; for planning. |
 | `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
 
 ## Command line

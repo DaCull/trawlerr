@@ -25,7 +25,7 @@ MBID_FETCH = "aaaaaaaa-0000-0000-0000-000000000002"
 
 
 class FakeMB:
-    def identify(self, artist=None, title=None, mbid=None, length_s=None, album=None):
+    def identify(self, artist=None, title=None, mbid=None, length_s=None, album=None, isrc=None):
         if title == "Owned Song":
             return Recording(MBID_OWNED, "Owned Song", "Known Artist", length_s=200)
         if title == "Maple Leaf Rag":

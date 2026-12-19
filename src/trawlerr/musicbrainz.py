@@ -6,8 +6,9 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from . import __version__
-from .util import RateLimiter, bare_title, http_json, norm, split_artists
+from .util import HttpError, RateLimiter, bare_title, http_json, norm, split_artists
 
+ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 TYPE_RANK = {"Album": 0, "EP": 1, "Single": 2}
 
@@ -29,6 +30,7 @@ class Recording:
     # every release this recording is on, so a studio album called "Live ..." isn't taken for a concert
     album_titles: list = field(default_factory=list)
     disambiguation: str = ""  # MusicBrainz's note, e.g. "live, 1975-12-08: Madison Square Garden"
+    identified_by: str = ""  # "mbid", "isrc" or "name": how this recording was found
 
     @property
     def version(self):
@@ -316,9 +318,40 @@ class MusicBrainz:
             found = self._find(artist, title, length_s, fuzzy=True)
         return [self._to_recording(r) for r in found[:limit]]
 
-    def identify(self, artist=None, title=None, mbid=None, length_s=None, album=None):
+    def by_isrc(self, isrc, length_s=None):
+        """The recording an ISRC belongs to (exports from streaming services carry them).
+        An ISRC can be attached to more than one recording; the original version with
+        the closest length wins."""
+        isrc = re.sub(r"[\s-]", "", isrc or "").upper()
+        if not ISRC.fullmatch(isrc):
+            return None
+        try:
+            data = self._get(f"/ws/2/isrc/{isrc}", {"inc": "artist-credits+releases+release-groups"})
+        except HttpError as e:
+            if e.status in (400, 404):
+                return None
+            raise
+        recs = (data or {}).get("recordings") or []
+        if not recs:
+            return None
+
+        def rank(rec):
+            rels = rec.get("releases") or []
+            other = bool(rec.get("video")) or bool(set(norm(rec.get("disambiguation")).split()) & DISAMBIGUATION_WORDS)
+            off = abs(rec["length"] / 1000.0 - length_s) if length_s and rec.get("length") else 0.0
+            return (other, round(off), 0 if rels else 1)
+
+        best = min(recs, key=rank)
+        return self._to_recording(best) if best.get("releases") else self.lookup(best["id"])
+
+    def identify(self, artist=None, title=None, mbid=None, length_s=None, album=None, isrc=None):
+        rec = None
         if mbid and UUID.fullmatch(mbid):
-            return self.lookup(mbid.lower())
-        if artist and title:
-            return self.find(artist, title, length_s, album)
-        return None
+            rec, how = self.lookup(mbid.lower()), "mbid"
+        if rec is None and isrc:
+            rec, how = self.by_isrc(isrc, length_s), "isrc"
+        if rec is None and artist and title:
+            rec, how = self.find(artist, title, length_s, album), "name"
+        if rec is not None:
+            rec.identified_by = how
+        return rec
