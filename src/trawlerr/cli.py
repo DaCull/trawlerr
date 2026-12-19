@@ -1,0 +1,210 @@
+"""Command line: `trawlerr serve`, `trawlerr get`, `trawlerr check-config`."""
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+import time
+
+from . import __version__, config
+
+
+def parse_track(text):
+    """'Artist - Title' -> {"artist", "title"}; a bare MusicBrainz ID -> {"mbid"}."""
+    from .musicbrainz import UUID
+
+    text = text.strip()
+    m = UUID.search(text)
+    if m and len(text) <= 80 and " - " not in text:
+        return {"mbid": m.group(0).lower()}
+    if " - " not in text:
+        raise ValueError(f"expected 'Artist - Title', got {text!r}")
+    artist, title = text.split(" - ", 1)
+    return {"artist": artist.strip(), "title": title.strip()}
+
+
+def cmd_serve(cfg, _args):
+    from .api import serve
+    from .app import App
+
+    missing = config.problems(cfg)
+    if missing:
+        sys.exit("trawlerr: fix the config first:\n  " + "\n  ".join(missing))
+    app = App(cfg)
+    resumed = app.jobs.resume()
+    if resumed:
+        logging.getLogger("trawlerr").info("resumed %d unfinished tracks", resumed)
+    httpd = serve(app, cfg.server.host, cfg.server.port)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        while not stop.is_set():
+            stop.wait(1)
+    except KeyboardInterrupt:
+        pass
+    httpd.shutdown()
+    app.jobs.shutdown()
+
+
+def mmss(seconds):
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}" if seconds else "?:??"
+
+
+def track_name(t):
+    req = t["request"]
+    return f"{req.get('artist', '')} - {req.get('title', '')}".strip(" -") or req.get("mbid")
+
+
+def status_line(t):
+    line = t["state"] + (f" ({t['progress']})" if t.get("progress") else "")
+    if t.get("reason"):
+        line += f": {t['reason']}"
+    if t.get("source"):
+        line += f" [{t['source'].get('format')} from {t['source'].get('user')}]"
+    if t.get("navidrome_id"):
+        line += f" navidrome:{t['navidrome_id']}"
+    if t.get("timings"):
+        tm = dict(t["timings"])
+        total = tm.pop("total", None)
+        line += f" ({total}s: " + ", ".join(f"{k} {v}s" for k, v in tm.items()) + ")"
+    return line
+
+
+def show_review(t):
+    r, rec = t["review"], t.get("recording") or {}
+    until = time.strftime("%H:%M", time.localtime(r["expires_at"]))
+    print(f"\n  {track_name(t)}: waiting for you (until {until})" + (f" - {r['note']}" if r.get("note") else ""))
+    ident = "identified" if rec.get("identified") else "NOT on MusicBrainz, using your wording"
+    album = f" [{rec['album']}]" if rec.get("album") else ""
+    print(f"    {ident}: {rec.get('artist')} - {rec.get('title')}{album} {mmss(rec.get('length'))}")
+    alts = [a for a in r["alternatives"] if not a.get("chosen")]
+    if alts:
+        print("    other recordings on MusicBrainz:")
+        for i, a in enumerate(alts):
+            note = f" ({a['disambiguation']})" if a.get("disambiguation") else ""
+            alb = f" [{a['album']}]" if a.get("album") else ""
+            print(f"      m{i}) {a['title']}{note}{alb} {mmss(a.get('length'))}")
+    print("    files:")
+    for c in r["candidates"]:
+        ok = {True: "length ok", False: "LENGTH DIFFERS", None: "length ?"}[c["length_matches"]]
+        slot = "free slot" if c["free_slot"] else f"queue {c['queue']}"
+        print(f"      {c['candidate']}) {c['format']:<7} {mmss(c['length'])} {ok:<14} {slot:<10} {c['user']}")
+        print(f"         {c['file']}")
+    return alts
+
+
+def ask_review(t, alts):
+    """One answer from the keyboard, as an API decision body (None: leave it waiting)."""
+    n = len(t["review"]["candidates"])
+    while True:
+        a = input("    [Enter] accept, 0-9 pick a file, n next, m0.. that recording, r new wording, c cancel, s skip: ")
+        a = a.strip().lower()
+        if a == "":
+            return {"action": "accept"}
+        if a.isdigit() and int(a) < n:
+            return {"action": "pick", "candidate": int(a)}
+        if a == "n":
+            return {"action": "another"}
+        if a.startswith("m") and a[1:].isdigit() and int(a[1:]) < len(alts):
+            return {"action": "retry", "mbid": alts[int(a[1:])]["mbid"]}
+        if a == "r":
+            try:
+                new = parse_track(input("    new 'Artist - Title' (or a MusicBrainz ID): "))
+            except ValueError as e:
+                print(f"    {e}")
+                continue
+            return {"action": "retry", **new}
+        if a == "c":
+            return {"action": "cancel"}
+        if a == "s":
+            return None
+
+
+def cmd_get(cfg, args):
+    from .util import HttpError, http_json
+
+    tracks = [parse_track(t) for t in args.tracks]
+    if args.file:
+        with open(args.file, encoding="utf-8") as f:
+            tracks += [parse_track(line) for line in f if line.strip() and not line.startswith("#")]
+    if not tracks:
+        sys.exit("nothing to fetch")
+    if args.review and not sys.stdin.isatty():
+        sys.exit(
+            "--review asks you questions: run it in a terminal (docker exec -it trawlerr trawlerr get --review ...)"
+        )
+    base = args.url or f"http://127.0.0.1:{cfg.server.port}"
+    headers = {"X-Api-Key": args.api_key or cfg.server.api_key}
+    body = {"tracks": tracks, "client": "cli", "review": args.review}
+    job = http_json("POST", f"{base}/api/v1/requests", headers=headers, body=body)
+    print(f"request {job['id']}: {len(tracks)} track(s)")
+    shown, skipped, asked_keep = {}, set(), set()
+    while True:
+        acted = False
+        status = http_json("GET", f"{base}/api/v1/requests/{job['id']}", headers=headers)
+        for t in status["tracks"]:
+            i, line = t["n"], status_line(t)
+            if shown.get(i) != line:
+                print(f"  {track_name(t)}: {line}", flush=True)
+                shown[i] = line
+        for t in status["tracks"]:
+            i, decision = t["n"], None
+            if t["state"] == "awaiting_review" and i not in skipped:
+                decision = ask_review(t, show_review(t))
+                if decision is None:
+                    skipped.add(i)
+            elif args.review and t["state"] == "fetched" and (i, t.get("navidrome_id")) not in asked_keep:
+                asked_keep.add((i, t.get("navidrome_id")))
+                if input(f"    keep {track_name(t)}? Have a listen first. [Y/n] ").strip().lower() == "n":
+                    decision = {"action": "reject"}
+            if decision:
+                try:
+                    http_json("POST", f"{base}/api/v1/requests/{job['id']}/tracks/{i}", headers=headers, body=decision)
+                    shown.pop(i, None)
+                    acted = True
+                except HttpError as e:
+                    print(f"    not done: {e.body}")
+        waiting = {t["n"] for t in status["tracks"] if t["state"] == "awaiting_review"}
+        if not acted and (status["done"] or (status["settled"] and waiting <= skipped)):
+            break
+        time.sleep(3)
+    if skipped & waiting:
+        print(f"left waiting for review (answer within the hour via the API): request {job['id']}")
+    if args.json:
+        print(json.dumps(status, indent=2))
+
+
+def cmd_check_config(cfg, _args):
+    missing = config.problems(cfg)
+    for m in missing:
+        print("missing:", m)
+    print("config OK" if not missing else "config incomplete")
+    return 1 if missing else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="trawlerr", description="Fetch individual tracks from Soulseek.")
+    ap.add_argument("--config", help=f"config file (default {config.DEFAULT_PATH} or $TRAWLERR_CONFIG)")
+    ap.add_argument("--version", action="version", version=f"trawlerr {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve", help="run the service")
+    g = sub.add_parser("get", help="fetch tracks: 'Artist - Title' or a MusicBrainz recording ID")
+    g.add_argument("tracks", nargs="*")
+    g.add_argument("--file", help="a text file with one 'Artist - Title' per line")
+    g.add_argument("--url", help="service URL (default: this machine, configured port)")
+    g.add_argument("--api-key", help="API key (default: from the config)")
+    g.add_argument("--json", action="store_true", help="print the final status as JSON")
+    g.add_argument("--review", action="store_true", help="choose the file yourself before it downloads")
+    sub.add_parser("check-config", help="report missing settings")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cfg = config.load(args.config)
+    return {"serve": cmd_serve, "get": cmd_get, "check-config": cmd_check_config}[args.cmd](cfg, args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

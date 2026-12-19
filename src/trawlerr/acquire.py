@@ -1,0 +1,487 @@
+"""The per-track pipeline: identify, check the library, search, download, tag, hand over."""
+
+import logging
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+
+from . import matcher
+from .musicbrainz import Recording
+from .util import HttpError, bare_title, norm
+
+log = logging.getLogger("trawlerr")
+
+QUEUED_STATES = ("Requested", "Queued", "Initializing")
+REVIEW_WINDOW_S = 3600  # an unanswered review expires; the requester starts over
+STALE_S = 900  # an accepted list older than this is searched again before downloading
+
+
+@dataclass
+class Result:
+    state: str  # in_library | fetched | not_found | failed | awaiting_review | expired
+    reason: str = ""
+    navidrome_id: str | None = None
+    path: str | None = None
+    recording: dict = field(default_factory=dict)
+    source: dict = field(default_factory=dict)
+    timings: dict = field(default_factory=dict)  # seconds per step, rounded
+    proposal: dict | None = None  # awaiting_review: what to show the requester
+
+    def as_dict(self):
+        return asdict(self)
+
+
+def unidentified_tags(rec, own):
+    """Tags for a track MusicBrainz doesn't know. If the file's own title and artist
+    agree with the request (ignoring case, accents and bracketed notes), keep the
+    file's tags, which are usually tidier than typed or scraped text; otherwise
+    write the request as given."""
+    title = (own.get("title") or [""])[0]
+    artists = matcher.name_list(" & ".join(own.get("artist") or []))
+    same_title = bare_title(title) and bare_title(title) == bare_title(rec.title)
+    if same_title and set(artists) & set(matcher.name_list(rec.artist)):
+        # but a version asked for ("Song (Live)") stays in the title, so the live copy
+        # can't later pass for the studio one
+        asked = set(norm(rec.title).split()) & matcher.VARIANT_WORDS
+        return [("title", rec.title)] if asked - set(norm(title).split()) else []
+    return rec.tags()
+
+
+def mmss(seconds):
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}" if seconds else "?:??"
+
+
+def info_of(rec):
+    return {
+        "mbid": rec.mbid,
+        "identified": bool(rec.mbid),
+        "artist": rec.artist,
+        "title": rec.title,
+        "album": rec.album,
+        "length": rec.length_s,
+        "version": rec.version,
+    }
+
+
+def key_of(rec):
+    return rec.mbid or f"{norm(rec.artist)}|{norm(rec.title)}"
+
+
+def rejected_of(ctx):
+    return {tuple(x) for x in ctx.get("rejected", [])}
+
+
+def bare_title_keep_case(title):
+    """The title without bracketed notes, as typed: 'Song (feat. X)' -> 'Song'."""
+    return re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", title).strip() or title
+
+
+class Acquirer:
+    def __init__(self, cfg, mb, slskd, library, navidrome, clock=time.monotonic, sleep=time.sleep, now=time.time):
+        self.cfg = cfg.acquire
+        self.mb, self.slskd, self.library, self.navidrome = mb, slskd, library, navidrome
+        self.clock, self.sleep, self.now = clock, sleep, now
+        self._scan_lock = threading.Lock()
+        self._keys_lock = threading.Lock()
+        self._key_locks = {}
+        # early Soulseek searches, run while MusicBrainz is asked; one per running track
+        self._pool = ThreadPoolExecutor(max_workers=max(2, cfg.acquire.max_parallel), thread_name_prefix="search")
+
+    @contextmanager
+    def _timed(self, timings, step):
+        start = self.clock()
+        try:
+            yield
+        finally:
+            timings[step] = round(timings.get(step, 0) + self.clock() - start, 1)
+
+    def _lock_for(self, key):
+        with self._keys_lock:
+            return self._key_locks.setdefault(key, threading.Lock())
+
+    # -- entry point ---------------------------------------------------------
+    def acquire(self, req, progress=lambda msg: None, ctx=None):
+        """req: {"artist", "title", optional "mbid", "album", "length"}.
+
+        ctx (kept by the caller between runs of the same track) holds the review
+        state: "review" (stop for the requester before downloading), "proposal" (what
+        was shown), "decision" (the requester's answer, consumed here) and "rejected"
+        ([user, file] pairs never to offer again)."""
+        ctx = {} if ctx is None else ctx
+        artist, title = (req.get("artist") or "").strip(), (req.get("title") or "").strip()
+        timings, began = {}, self.clock()
+        decision, proposal = ctx.pop("decision", None), ctx.pop("proposal", None)
+        if decision and not proposal:
+            raise ValueError("nothing to decide on: no review for this track")
+        if decision and self.now() - proposal["searched_at"] > REVIEW_WINDOW_S:
+            # the requester starts over (a new request, or retry); trawlerr doesn't guess
+            result = Result("expired", "the review wasn't answered within an hour")
+        elif decision:
+            result = self._decide(decision, proposal, artist, title, progress, timings, ctx)
+        else:
+            result = self._acquire_timed(req, artist, title, progress, timings, ctx)
+        result.timings = {**timings, "total": round(self.clock() - began, 1)}
+        log.info(
+            "%s - %s: %s %s",
+            artist or req.get("mbid"),
+            title,
+            result.state,
+            " ".join(f"{k}={v}s" for k, v in result.timings.items()),
+        )
+        return result
+
+    def _acquire_timed(self, req, artist, title, progress, timings, ctx):
+        # Owned under the name as typed? Then MusicBrainz isn't needed at all. The title
+        # must match in full, so "Song (Live)" still doesn't count as "Song".
+        if artist and title and not req.get("mbid"):
+            with self._timed(timings, "library"):
+                owned = self.library.find(artist, title)
+            if owned:
+                rec = Recording(None, title, artist)
+                return Result("in_library", f"matched by {owned.how}", self._song_id(rec), owned.path, info_of(rec))
+
+        # Start searching Soulseek with the request's own words while MusicBrainz is asked:
+        # a search takes ~15 s anyway, so the lookup mostly costs nothing.
+        early = None
+        if artist and title:
+            q = matcher.search_text(matcher.lead_name(artist), title)
+            early = (q, self._pool.submit(self.slskd.search, q))
+            progress(f"searching Soulseek for '{q}'; identifying on MusicBrainz")
+        try:
+            with self._timed(timings, "musicbrainz"):
+                rec = self.mb.identify(
+                    artist or None, title or None, req.get("mbid"), req.get("length"), req.get("album")
+                )
+        except HttpError as e:
+            log.warning("MusicBrainz lookup failed: %s", e)
+            rec = None
+        if rec is None:
+            if not (artist and title):
+                return Result("not_found", "no such recording on MusicBrainz")
+            rec = Recording(
+                mbid=None,
+                title=title,
+                artist=artist,
+                length_s=req.get("length"),
+                album=req.get("album"),
+                albumartist=artist,
+            )
+            progress("not on MusicBrainz; using the request as given")
+        with self._lock_for(key_of(rec)):  # the same track asked for twice at once is fetched once
+            owned = self._owned(rec, timings)
+            if owned:
+                return owned
+            memo = {}  # Soulseek results by query, reused when trying other recordings
+            cands = self._search(rec, artist, title, progress, timings, early, rejected_of(ctx), memo)
+            if not cands and rec.mbid and not req.get("mbid"):
+                # MusicBrainz's pick may be the wrong one of many same-titled recordings (a
+                # radio edit, an unmarked bootleg), so its length rules out the right files:
+                # try the next likely recordings with a different length.
+                for alt in self._other_recordings(rec, title, timings):
+                    progress(f"no files fit that recording; trying the {mmss(alt.length_s)} one [{alt.album}]")
+                    owned = self._owned(alt, timings)
+                    if owned:
+                        return owned
+                    cands = self._search(alt, artist, title, progress, timings, None, rejected_of(ctx), memo)
+                    if cands:
+                        rec = alt
+                        break
+            if not cands:
+                return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
+            if ctx.get("review"):
+                return self._propose(rec, artist, title, cands, timings)
+            return self._fetch(rec, cands, progress, timings)
+
+    def _other_recordings(self, rec, title, timings, limit=2):
+        """Up to `limit` more recordings worth a try: same title, not another version
+        (unless one was asked for), and a length that rules in different files."""
+        try:
+            with self._timed(timings, "musicbrainz"):
+                alts = self.mb.alternatives(rec.artist, rec.title, limit=10)
+        except HttpError as e:
+            log.info("MusicBrainz alternatives failed: %s", e)
+            return []
+        asked = set(norm(title).split()) & matcher.VARIANT_WORDS
+        lengths, out = [rec.length_s], []
+        tol = self.cfg.duration_tolerance_s
+        for alt in alts:
+            if alt.mbid == rec.mbid or (alt.version and not asked) or not alt.length_s:
+                continue
+            if any(n and abs(alt.length_s - n) <= tol for n in lengths):
+                continue
+            lengths.append(alt.length_s)
+            out.append(alt)
+            if len(out) >= limit:
+                break
+        return out
+
+    # -- review ----------------------------------------------------------------
+    def _propose(self, rec, artist, title, cands, timings, note="", searched_at=None):
+        """Stop for the requester: what trawlerr would fetch, and what else there is."""
+        alternatives = []
+        a, t = (rec.artist, rec.title) if rec.mbid else (artist, title)
+        if a and t:
+            try:
+                with self._timed(timings, "musicbrainz"):
+                    alternatives = self.mb.alternatives(a, bare_title_keep_case(t))
+            except HttpError as e:
+                log.info("MusicBrainz alternatives failed: %s", e)
+        proposal = {
+            "searched_at": searched_at or self.now(),
+            "note": note,
+            "tolerance": self.cfg.duration_tolerance_s,
+            "rec": asdict(rec),
+            "candidates": [asdict(c) for c in cands],
+            "alternatives": [
+                {**info_of(r), "disambiguation": r.disambiguation, "date": r.date, "chosen": r.mbid == rec.mbid}
+                for r in alternatives
+            ],
+        }
+        return Result("awaiting_review", note, recording=info_of(rec), proposal=proposal)
+
+    def _decide(self, decision, proposal, artist, title, progress, timings, ctx):
+        rec = Recording(**proposal["rec"])
+        cands = [matcher.Candidate(**c) for c in proposal["candidates"]]
+        rejected = rejected_of(ctx)
+        cands = [c for c in cands if (c.username, c.filename) not in rejected]
+        action = decision.get("action")
+
+        def fresh(note):
+            progress(f"searching Soulseek again for {rec.artist} - {rec.title}")
+            new = self._search(rec, artist, title, progress, timings, None, rejected_of(ctx))
+            if not new:
+                return Result("not_found", "no other matching file on Soulseek", recording=info_of(rec))
+            return self._propose(rec, artist, title, new, timings, note)
+
+        if action == "another":  # the top choice is wrong: show the next one
+            if cands:
+                ctx.setdefault("rejected", []).append([cands[0].username, cands[0].filename])
+                cands = cands[1:]
+            if cands:
+                return self._propose(
+                    rec, artist, title, cands, timings, "the next choice", searched_at=proposal["searched_at"]
+                )
+            return fresh("fresh search results")
+        with self._lock_for(key_of(rec)):
+            owned = self._owned(rec, timings)
+            if owned:
+                return owned
+            if action == "pick":
+                n = int(decision.get("candidate", -1))
+                pool = [matcher.Candidate(**c) for c in proposal["candidates"]]
+                if not 0 <= n < len(pool):
+                    raise ValueError(f"no candidate {n}")
+                result = self._fetch(rec, [pool[n]], progress, timings)
+                if result.state == "fetched":
+                    return result
+                return fresh(f"that file couldn't be fetched ({result.reason}); fresh search results")
+            # accept: fetch the best, falling back down the list; a list older than a
+            # few minutes is searched again first, since uploaders come and go
+            if not cands or self.now() - proposal["searched_at"] > STALE_S:
+                cands = self._search(rec, artist, title, progress, timings, None, rejected) or cands
+            if not cands:
+                return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
+            return self._fetch(rec, cands, progress, timings)
+
+    def reject(self, path, source, ctx):
+        """The requester heard a fetched track and says it's wrong: forget and delete it,
+        and never offer that file again."""
+        self.library.unregister(path, keep_dir=getattr(self.slskd, "downloads_dir", None))
+        if source.get("user") and source.get("file"):
+            ctx.setdefault("rejected", []).append([source["user"], source["file"]])
+        with self._scan_lock:
+            try:
+                self.navidrome.scan()
+            except Exception as e:  # noqa: BLE001 - it drops out at the next scan anyway
+                log.warning("Navidrome scan failed: %s", e)
+
+    # -- fetching ----------------------------------------------------------------
+    def _owned(self, rec, timings):
+        # by name as "Song (Live)" when MusicBrainz marks it live: the studio "Song" isn't it
+        with self._timed(timings, "library"):
+            owned = self.library.find(rec.artist, rec.display_title, rec.mbid)
+        if owned:
+            return Result("in_library", f"matched by {owned.how}", self._song_id(rec), owned.path, info_of(rec))
+        return None
+
+    def _fetch(self, rec, cands, progress, timings):
+        deadline = self.clock() + self.cfg.track_timeout_s
+        tried, failures = 0, []
+        for cand in cands:
+            if self.clock() >= deadline:
+                break
+            tried += 1
+            progress(f"trying {cand.label} from {cand.username}")
+            with self._timed(timings, "download"):
+                path, why = self._download(cand, deadline)
+            if not path:
+                failures.append(f"{cand.username}: {why}")
+                continue
+            progress("downloaded; registering")
+            try:
+                with self._timed(timings, "register"):
+                    self.library.register(path, rec.tags() if rec.mbid else lambda own: unidentified_tags(rec, own))
+            except RuntimeError as e:  # musefs couldn't read it: a broken or fake file
+                log.warning("unusable download from %s: %s", cand.username, e)
+                failures.append(f"{cand.username}: the file isn't readable audio (deleted)")
+                self._discard(path)
+                continue
+            with self._timed(timings, "scan"):
+                song = self._scan_and_find(rec)
+            return Result(
+                "fetched",
+                "",
+                song,
+                path,
+                info_of(rec),
+                {"user": cand.username, "file": cand.filename, "format": cand.label},
+            )
+        why = "timed out" if self.clock() >= deadline else "every candidate failed"
+        detail = "; ".join(failures[:5]) + (" ..." if len(failures) > 5 else "")
+        detail = f" ({detail})" if detail else ""
+        return Result("not_found", f"{why} after {tried} of {len(cands)} candidates{detail}", recording=info_of(rec))
+
+    # -- steps -------------------------------------------------------------
+    def _search(self, rec, artist, title, progress, timings=None, early=None, rejected=frozenset(), memo=None):
+        timings = {} if timings is None else timings
+        memo = {} if memo is None else memo
+        queries, done = [], set()
+
+        def add(name, t):
+            q = matcher.search_text(name, t)
+            if q and q not in queries:
+                queries.append(q)
+
+        if rec.artist_names:  # MusicBrainz says who's credited, so names stay whole
+            add(rec.artist_names[0], rec.title)
+        else:  # free text: whole first (a duo's name), then split (a collaboration)
+            add(rec.artist, rec.title)
+            add(matcher.first_name(rec.artist), rec.title)
+        if artist and title:  # the request's own spelling, e.g. a romanised name
+            add(artist, title)
+            add(matcher.first_name(artist), title)
+        # Last resort: the title alone. The Soulseek server silently drops searches
+        # containing blocked phrases (often artist names), so "artist title" can come
+        # back empty while the files are there. The matcher still requires a credited
+        # artist in the file's path, so this widens the search, not what counts as a match.
+        add("", rec.title)
+        names = matcher.name_list(rec.artist_names) if rec.artist_names else matcher.name_list(rec.artist)
+        if rec.artist_names:
+            names += [n for n in matcher.name_list([rec.artist, artist]) if n not in names]
+
+        def pick(responses):
+            found = matcher.candidates(
+                responses,
+                rec.title,
+                names,
+                rec.length_s,
+                self.cfg.duration_tolerance_s,
+                self.cfg.max_candidates,
+                albums=[a for a in [rec.album, *rec.album_titles] if a],
+            )
+            return [c for c in found if (c.username, c.filename) not in rejected]
+
+        if early:  # the search started alongside the MusicBrainz lookup
+            q, fut = early
+            done.add(q)
+            try:
+                with self._timed(timings, "search"):  # only the wait past the lookup counts
+                    responses = fut.result()
+            except Exception as e:  # noqa: BLE001 - fall through to the other queries
+                log.info("early search for %r failed: %s", q, e)
+                responses = []
+            memo[q] = responses
+        for q, responses in list(memo.items()):  # results already in hand cost nothing
+            done.add(q)
+            cands = pick(responses)
+            if cands:
+                return cands
+        for q in queries:
+            if q in done:
+                continue
+            progress(f"searching Soulseek for '{q}'")
+            with self._timed(timings, "search"):
+                responses = memo[q] = self.slskd.search(q)
+            cands = pick(responses)
+            if cands:
+                return cands
+        return []
+
+    def _download(self, cand, deadline):
+        """Download one candidate: (local path, None) on success, else (None, why)."""
+        for attempt in range(3):
+            try:
+                self.slskd.enqueue(cand.username, cand.filename, cand.size)
+                break
+            except HttpError as e:
+                # slskd gives up after 5 s when the uploader's computer is slow to answer;
+                # common on Soulseek, and often fine a moment later
+                if "timed out" in (e.body or "").lower() and attempt < 2 and self.clock() < deadline:
+                    log.info("connecting to %s timed out; trying again", cand.username)
+                    self.sleep(5)
+                    continue
+                log.info("enqueue refused by %s: %s", cand.username, e)
+                return None, f"slskd refused to queue it ({e.status}: {e.body[:120]})"
+        started = self.clock()
+        last_bytes, last_move = -1, started
+        while self.clock() < deadline:
+            self.sleep(3)
+            t = self.slskd.transfer(cand.username, cand.filename)
+            if t is None:
+                continue
+            state = t.get("state", "")
+            if state.startswith("Completed"):
+                if "Succeeded" in state:
+                    path = self.slskd.local_path(cand.filename, cand.size or None)
+                    return (path, None) if path else (None, "finished, but the file isn't in the downloads folder")
+                return None, state.lower()
+            now = self.clock()
+            if any(state.startswith(q) for q in QUEUED_STATES):
+                if now - started > self.cfg.start_timeout_s:
+                    self.slskd.cancel(cand.username, t.get("id"))
+                    return None, f"still {state.lower()} after {self.cfg.start_timeout_s}s"
+                continue
+            done = t.get("bytesTransferred") or 0
+            if done != last_bytes:
+                last_bytes, last_move = done, now
+            elif now - last_move > self.cfg.start_timeout_s:  # stalled mid-transfer
+                self.slskd.cancel(cand.username, t.get("id"))
+                return None, "stalled mid-transfer"
+        t = self.slskd.transfer(cand.username, cand.filename)
+        if t:
+            self.slskd.cancel(cand.username, t.get("id"))
+        return None, "out of time"
+
+    def _discard(self, path):
+        try:
+            os.remove(path)
+            folder = os.path.dirname(path)
+            keep = getattr(self.slskd, "downloads_dir", None)
+            if not keep or os.path.realpath(folder) != os.path.realpath(keep):
+                os.rmdir(folder)  # only if that left it empty
+        except OSError:
+            pass
+
+    def _song_id(self, rec):
+        try:
+            return self.navidrome.find_song(rec.title, rec.artist, rec.mbid)
+        except Exception as e:  # noqa: BLE001 - the ID is a convenience, not essential
+            log.info("Navidrome lookup failed: %s", e)
+            return None
+
+    def _scan_and_find(self, rec):
+        for _ in range(3):
+            with self._scan_lock:
+                try:
+                    self.navidrome.scan()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Navidrome scan failed: %s", e)
+            song = self._song_id(rec)
+            if song:
+                return song
+            self.sleep(10)
+        return None

@@ -1,0 +1,64 @@
+"""Wiring: build the backends from the config and hold them together."""
+
+from .acquire import Acquirer
+from .jobs import Jobs
+from .library import make_library
+from .musicbrainz import MusicBrainz
+from .navidrome import Navidrome
+from .slskd import Slskd
+
+
+class App:
+    def __init__(self, cfg, *, mb=None, slskd=None, library=None, navidrome=None, **acquirer_kw):
+        self.cfg = cfg
+        self.api_key = cfg.server.api_key
+        self.mb = mb or MusicBrainz(cfg.musicbrainz)
+        self.slskd = slskd or Slskd(cfg.slskd)
+        self.library = library or make_library(cfg.library)
+        self.navidrome = navidrome or Navidrome(cfg.navidrome)
+        self.acquirer = Acquirer(cfg, self.mb, self.slskd, self.library, self.navidrome, **acquirer_kw)
+        self.jobs = Jobs(
+            cfg.server.database,
+            self.acquirer,
+            cfg.acquire.max_parallel,
+            **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
+        )
+
+    def recordings(self, artist, title, limit=10, album=None):
+        """MusicBrainz recordings that fit, best first, live and other versions
+        included: for a requester to pick an mbid from."""
+        return [
+            {
+                "mbid": r.mbid,
+                "artist": r.artist,
+                "title": r.title,
+                "disambiguation": r.disambiguation,
+                "version": r.version,
+                "album": r.album,
+                "albums": r.album_titles,
+                "date": r.date,
+                "length": r.length_s,
+            }
+            for r in self.mb.alternatives(artist, title, limit=limit, album=album)
+        ]
+
+    def check(self, artist=None, title=None, mbid=None):
+        """Is this recording already playable? Doesn't download anything."""
+        rec = self.mb.identify(artist, title, mbid)
+        a, t, m = (rec.artist, rec.display_title, rec.mbid) if rec else (artist, title, None)
+        owned = self.library.find(a or "", t or "", m)
+        if owned is None and rec and artist and title:
+            owned = self.library.find(artist, title)
+        out = {"in_library": bool(owned)}
+        if rec:
+            out["recording"] = {
+                "mbid": rec.mbid,
+                "artist": rec.artist,
+                "title": rec.title,
+                "album": rec.album,
+                "length": rec.length_s,
+            }
+        if owned:
+            out["matched_by"] = owned.how
+            out["navidrome_id"] = self.acquirer._song_id(rec) if rec else None
+        return out

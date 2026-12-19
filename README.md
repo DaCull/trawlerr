@@ -1,3 +1,107 @@
 # trawlerr
 
-Fetches individual tracks from Soulseek for bots and playlists. Work in progress.
+Fetches individual tracks from Soulseek for bots and playlists.
+
+A bot (or you, from the command line) asks trawlerr to make sure some recordings
+are playable. For each one trawlerr identifies the recording on MusicBrainz,
+checks whether it is already in the library, and otherwise finds the best file
+on Soulseek through [slskd](https://github.com/slskd/slskd), downloads it,
+registers it in the library with MusicBrainz tags, has the media server pick it
+up, and reports the media server's track ID back.
+
+trawlerr decides *how* to get a track, never *what* to get: that is the bots'
+job, and bots talk to trawlerr only through its API.
+
+Status: v0.2, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+(audio files are never modified; tags live in the musefs store). Media server:
+Navidrome.
+
+## How a track is chosen
+
+- The file's duration must be within a few seconds of the MusicBrainz length,
+  its file name must contain the title and its path one of the credited artists,
+  and it must not be an unrequested Live/Remix/Acoustic/... variant.
+- If no file fits the recording MusicBrainz picked (often a radio edit or an
+  unmarked bootleg among many same-titled recordings), the next likely
+  recordings with a different length are tried, reusing the same search results.
+- Survivors are ranked by format (FLAC, then MP3 V0, MP3 320, other MP3) plus
+  how soon the uploader can start (free slot, queue, speed). The FLAC preference
+  is weak on purpose: an MP3 that starts now beats a FLAC stuck in a queue.
+- A download that hasn't started (or stalls) within `start_timeout_s` is
+  cancelled and the next candidate is tried; a track gives up after
+  `track_timeout_s`.
+- Only the same recording counts as already owned (by MusicBrainz recording ID,
+  or by artist and full title): a live version is not the studio track. Tracks
+  from releases tagged as live don't count for a studio request, and loose
+  tracks MusicBrainz marks as another version get it in their title ("Song (Live)").
+
+## Exact versions: MusicBrainz IDs and review
+
+Matching by "Artist - Title" is good but not perfect: trawlerr can't know which
+live version, remaster or cover you meant. Two ways to take control:
+
+- **Name the album** (`"album": "Open Water"`): MusicBrainz is searched on that release first.
+- **Ask for a MusicBrainz recording ID** (`mbid`) instead of a name. Use
+  `GET /api/v1/recordings` to find one; it lists live and other versions too.
+- **Review**: send `"review": true` (for the whole request or one track). After
+  searching, the track stops at `awaiting_review` with what trawlerr would fetch
+  (`review.candidates`, best first, with length checks), the MusicBrainz
+  recording it settled on and the others it considered (`review.alternatives`).
+  Answer within an hour, or the track ends as `expired` and you start over.
+
+Answers, `POST /api/v1/requests/{id}/tracks/{n}` with `{"action": ...}`:
+
+| Action | When | What happens |
+| --- | --- | --- |
+| `accept` | awaiting_review | Fetch the best file, falling back down the list. A list older than 15 minutes is searched again first. |
+| `pick` + `"candidate": n` | awaiting_review | Fetch that file. If it fails, fresh choices are shown. |
+| `another` | awaiting_review | The top choice is wrong: show the next (never offered again). |
+| `retry` + `artist`/`title`/`album` or `mbid` (+ optional `review`) | any finished or waiting state | Start the track over with the new request. |
+| `cancel` | awaiting_review | End the track (`cancelled`). |
+| `reject` | fetched | It's the wrong recording: removed from the library and deleted, never offered again, and the track runs again (stopping for review if it was reviewed). Works without review mode too. |
+
+A late or misplaced answer gets `409` with the reason; a bad one `400`.
+
+## API (v1)
+
+Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`).
+
+| Method and path | What it does |
+| --- | --- |
+| `GET /api/v1/health` | `{"status": "ok", "version": ...}` |
+| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "tracks": [{"artist", "title", "mbid"?, "album"?, "length"?, "review"?}]}` (each track needs an `mbid`, or an `artist` and `title`). Returns `202 {"id": ...}`. |
+| `GET /api/v1/requests/{id}` | Status: `done` (all finished), `settled` (nothing left for trawlerr to do), `needs_review` (track numbers), `progress`; per track `n`, `state` (`queued`, `working`, `awaiting_review`, `in_library`, `fetched`, `not_found`, `failed`, `expired`, `cancelled`), `reason`, `navidrome_id`, `recording` (with `identified` and `version`), `source`, `timings`, and `review` while awaiting review. |
+| `POST /api/v1/requests/{id}/tracks/{n}` | A decision for one track (see above). |
+| `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |
+| `GET /api/v1/library/check?artist=&title=` or `?mbid=` | Is it already playable? Downloads nothing. |
+| `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
+
+## Command line
+
+```sh
+trawlerr serve                                   # run the service
+trawlerr get "Scott Joplin - Maple Leaf Rag"
+trawlerr get --file wanted.txt                   # one "Artist - Title" per line
+trawlerr get --review "The Example Band - Night Drive"   # choose the file yourself, then keep or reject it
+trawlerr check-config
+```
+
+In a container: `docker exec trawlerr trawlerr get "Artist - Title"` (with
+`--review`, use `docker exec -it`, since it asks questions).
+
+## Configuration
+
+See [config.example.toml](config.example.toml). The config lives at
+`/config/trawlerr.toml` (or `$TRAWLERR_CONFIG`); keep it `chmod 600`.
+
+## Development
+
+```sh
+pip install -e ".[musefs,test]"
+pytest            # unit and end-to-end tests (fake slskd and Navidrome; real musefs if available)
+ruff check src tests
+```
+
+The end-to-end test uses a real `musefs` binary (`MUSEFS_BIN`, or a musefs
+checkout in `MUSEFS_REPO`) and `ffmpeg` to make test audio; it is skipped
+without them.

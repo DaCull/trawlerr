@@ -1,0 +1,39 @@
+# trawlerr configuration. Copy to /config/trawlerr.toml (chmod 600: it holds API keys).
+# The three API keys may instead come from the environment:
+# TRAWLERR_API_KEY, TRAWLERR_SLSKD_API_KEY, TRAWLERR_NAVIDROME_API_KEY.
+
+[server]
+host = "0.0.0.0"
+port = 7979
+api_key = ""                         # clients send it as X-Api-Key; 16+ characters (openssl rand -hex 24)
+database = "/config/trawlerr.db"     # jobs and results
+
+[slskd]
+url = "http://slskd:5030"
+api_key = ""                         # an slskd API key with read-write access
+downloads_dir = "/storage/music/downloads/soulseek"   # slskd's downloads folder, same path as in slskd
+search_timeout_s = 15
+search_interval_s = 5.0              # at least this long between searches
+
+[library]
+backend = "musefs"
+musefs_binary = "/usr/local/bin/musefs"
+loose_db = "/opt/appdata/musefs/loose.db"            # fetched tracks are registered here
+other_dbs = ["/opt/appdata/musefs/library.db"]       # also count as "already in the library" (read-only)
+
+[navidrome]
+url = "http://navidrome:4533"
+api_key = ""                         # a Navidrome API key (Subsonic apiKey)
+scan_wait_s = 300
+
+[musicbrainz]
+url = "https://musicbrainz.org"
+contact = ""                         # an email or URL; MusicBrainz asks for one in the User-Agent
+interval_s = 1.1
+
+[acquire]
+max_parallel = 3                     # tracks worked on at once
+track_timeout_s = 1800               # give up on a track after this long
+start_timeout_s = 120                # move to the next candidate if a download hasn't started (or stalls)
+duration_tolerance_s = 3.0
+max_candidates = 8
