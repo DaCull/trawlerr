@@ -740,3 +740,64 @@ def test_unreadable_download_is_deleted_and_the_next_tried(tmp_path):
     result = acq._fetch(rec, cands, lambda m: None, {})
     assert result.state == "fetched" and result.source["user"] == "good"
     assert not bad.exists() and not bad.parent.exists() and good.exists()
+
+
+def test_fetched_track_found_under_the_title_it_was_stored_as(tmp_path):
+    # unidentified request "Song (Single Version)"; the file's own tags say "Song"
+    # and are kept, so Navidrome only knows it as "Song"
+    from trawlerr.acquire import Acquirer
+    from trawlerr.config import Config
+    from trawlerr.matcher import Candidate
+    from trawlerr.musicbrainz import Recording
+
+    good = tmp_path / "A" / "x.mp3"
+    good.parent.mkdir()
+    good.write_bytes(b"x")
+
+    class S:
+        downloads_dir = str(tmp_path)
+
+        def enqueue(self, *a):
+            pass
+
+        def transfer(self, user, filename):
+            return {"id": "t", "state": "Completed, Succeeded"}
+
+        def local_path(self, filename, size=None):
+            return str(good)
+
+    class Lib:
+        def register(self, path, tags):
+            assert tags({"title": ["Night Drive"], "artist": ["Example Band"]}) == []
+
+    asked = []
+
+    class Nav:
+        def scan(self):
+            pass
+
+        def find_song(self, title, artist, mbid=None):
+            asked.append(title)
+            return "nd-7" if title == "Night Drive" else None
+
+    acq = Acquirer(Config(), None, S(), Lib(), Nav(), sleep=lambda s: None)
+    rec = Recording(None, "Night Drive (Single Version)", "EXAMPLE BAND", length_s=227)
+    cands = [Candidate("u", r"A\u\x.mp3", 9, "mp3", 227.0, True, 0, 1)]
+    result = acq._fetch(rec, cands, lambda m: None, {})
+    assert result.state == "fetched" and result.navidrome_id == "nd-7"
+    assert asked[0] == "Night Drive"
+
+
+def test_song_lookup_falls_back_to_the_plain_title_but_not_for_a_version():
+    from trawlerr.acquire import Acquirer
+    from trawlerr.config import Config
+    from trawlerr.musicbrainz import Recording
+
+    class Nav:
+        def find_song(self, title, artist, mbid=None):
+            return "nd-plain" if title == "Night Drive" else None
+
+    acq = Acquirer(Config(), None, None, None, Nav(), sleep=lambda s: None)
+    assert acq._song_id(Recording(None, "Night Drive (2011 Remaster)", "Example Band")) == "nd-plain"
+    assert acq._song_id(Recording(None, "Night Drive (Live)", "Example Band")) is None
+    assert acq._song_id(Recording(None, "Night Drive (Someone Remix)", "Example Band")) is None
