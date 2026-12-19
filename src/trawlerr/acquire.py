@@ -46,8 +46,10 @@ def unidentified_tags(rec, own):
     if same_title and set(artists) & set(matcher.name_list(rec.artist)):
         # but a version asked for ("Song (Live)") stays in the title, so the live copy
         # can't later pass for the studio one
-        asked = set(norm(rec.title).split()) & matcher.VARIANT_WORDS
-        return [("title", rec.title)] if asked - set(norm(title).split()) else []
+        # likewise any bracketed note asked for ("(Single Version)"): written into the
+        # title, so the next check by the same name finds it
+        asked = set(norm(rec.title).split()) - set(norm(title).split())
+        return [("title", rec.title)] if asked else []
     return rec.tags()
 
 
@@ -143,7 +145,9 @@ class Acquirer:
                 owned = self.library.find(artist, title)
             if owned:
                 rec = Recording(None, title, artist)
-                return Result("in_library", f"matched by {owned.how}", self._song_id(rec), owned.path, info_of(rec))
+                song = self._song_id(rec, owned.title, owned.artist)
+                if song:  # without a song ID, go on: MusicBrainz's ID can still find it
+                    return Result("in_library", f"matched by {owned.how}", song, owned.path, info_of(rec))
 
         # Start searching Soulseek with the request's own words while MusicBrainz is asked:
         # a search takes ~15 s anyway, so the lookup mostly costs nothing.
@@ -306,7 +310,8 @@ class Acquirer:
         with self._timed(timings, "library"):
             owned = self.library.find(rec.artist, rec.display_title, rec.mbid)
         if owned:
-            return Result("in_library", f"matched by {owned.how}", self._song_id(rec), owned.path, info_of(rec))
+            song = self._song_id(rec, owned.title, owned.artist)
+            return Result("in_library", f"matched by {owned.how}", song, owned.path, info_of(rec))
         return None
 
     def _fetch(self, rec, cands, progress, timings):

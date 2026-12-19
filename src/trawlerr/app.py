@@ -53,8 +53,8 @@ class App:
         if artist and title and not mbid:
             # owned under the name as given? Then MusicBrainz isn't needed (fast re-imports)
             owned = self.library.find(artist, title)
-            if owned:
-                song = self.acquirer._song_id(Recording(None, title, artist))
+            song = owned and self.acquirer._song_id(Recording(None, title, artist), owned.title, owned.artist)
+            if song:  # without a song ID, go on: MusicBrainz's ID can still find it
                 return {"in_library": True, "matched_by": owned.how, "navidrome_id": song}
         rec = self.mb.identify(artist, title, mbid, length, album, isrc)
         a, t, m = (rec.artist, rec.display_title, rec.mbid) if rec else (artist, title, None)
@@ -66,5 +66,7 @@ class App:
             out["recording"] = info_of(rec)
         if owned:
             out["matched_by"] = owned.how
-            out["navidrome_id"] = self.acquirer._song_id(rec or Recording(None, title or "", artist or ""))
+            out["navidrome_id"] = self.acquirer._song_id(
+                rec or Recording(None, title or "", artist or ""), owned.title, owned.artist
+            )
         return out

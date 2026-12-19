@@ -22,7 +22,7 @@ def bare_title(title):
     return norm(re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", title or ""))
 
 
-ARTIST_SPLIT = re.compile(r"\s*(?:&|,|\band\b|\bfeat\.?|\bft\.?|\bwith\b|\bx\b|\bvs\.?)\s*", re.IGNORECASE)
+ARTIST_SPLIT = re.compile(r"\s*(?:&|,|;|•|\band\b|\bfeat\.?|\bft\.?|\bwith\b|\bx\b|\bvs\.?)\s*", re.IGNORECASE)
 
 
 def split_artists(artist):

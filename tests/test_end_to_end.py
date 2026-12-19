@@ -373,7 +373,7 @@ def test_owned_by_typed_name_skips_musicbrainz_and_early_search_is_reused():
     class Lib:
         def find(self, artist, title, mbid=None):
             if (artist, title) == ("Owned Artist", "Owned Song"):
-                return type("Owned", (), {"how": "name", "path": "/x.flac"})()
+                return type("Owned", (), {"how": "name", "path": "/x.flac", "title": title, "artist": artist})()
             return None
 
     class Nav:
@@ -768,7 +768,11 @@ def test_fetched_track_found_under_the_title_it_was_stored_as(tmp_path):
 
     class Lib:
         def register(self, path, tags):
-            assert tags({"title": ["Night Drive"], "artist": ["Example Band"]}) == []
+            # the file's tags agree, but the asked-for note is written into the title
+            # so the next check under the same name finds it
+            assert tags({"title": ["Night Drive"], "artist": ["Example Band"]}) == [
+                ("title", "Night Drive (Single Version)")
+            ]
 
     asked = []
 
@@ -777,15 +781,15 @@ def test_fetched_track_found_under_the_title_it_was_stored_as(tmp_path):
             pass
 
         def find_song(self, title, artist, mbid=None):
-            asked.append(title)
-            return "nd-7" if title == "Night Drive" else None
+            asked.append((title, artist))
+            return "nd-7" if title == "Night Drive (Single Version)" else None
 
     acq = Acquirer(Config(), None, S(), Lib(), Nav(), sleep=lambda s: None)
     rec = Recording(None, "Night Drive (Single Version)", "EXAMPLE BAND", length_s=227)
     cands = [Candidate("u", r"A\u\x.mp3", 9, "mp3", 227.0, True, 0, 1)]
     result = acq._fetch(rec, cands, lambda m: None, {})
     assert result.state == "fetched" and result.navidrome_id == "nd-7"
-    assert asked[0] == "Night Drive"
+    assert asked[0] == ("Night Drive (Single Version)", "Example Band")  # the file's own artist spelling
 
 
 def test_song_lookup_falls_back_to_the_plain_title_but_not_for_a_version():

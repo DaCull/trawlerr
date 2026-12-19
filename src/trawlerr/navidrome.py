@@ -2,7 +2,7 @@
 
 import time
 
-from .util import http_json, norm, with_query
+from .util import http_json, norm, split_artists, with_query
 
 
 class Navidrome:
@@ -38,7 +38,14 @@ class Navidrome:
                 if (s.get("musicBrainzId") or "").lower() == mbid.lower():
                     return s["id"]
         want_t, want_a = norm(title), norm(artist)
-        for s in songs:
-            if norm(s.get("title")) == want_t and want_a in (norm(s.get("artist")), norm(s.get("displayArtist"))):
+        want_names = {norm(a) for a in split_artists(artist)}
+        title_hits = [s for s in songs if norm(s.get("title")) == want_t]
+        for s in title_hits:
+            if want_a in (norm(s.get("artist")), norm(s.get("displayArtist"))):
+                return s["id"]
+        for s in title_hits:  # "A & B" asked, Navidrome shows "A • B", or the reverse
+            names = {norm(a) for f in ("artist", "displayArtist") for a in split_artists(s.get(f))}
+            names |= {norm(a.get("name")) for a in s.get("artists") or [] if isinstance(a, dict)}
+            if want_names & names:
                 return s["id"]
         return None
