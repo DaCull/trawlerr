@@ -237,3 +237,37 @@ def test_isrc_lookup():
     rec = mb.identify("Scott Joplin", "Maple Leaf Rag", isrc="us-ab1-00-00001", length_s=188)
     assert rec.mbid == "close" and rec.identified_by == "isrc"
     assert mb.by_isrc("not an isrc") is None
+
+
+def test_answers_are_cached(tmp_path, monkeypatch):
+    from trawlerr import musicbrainz
+    from trawlerr.musicbrainz import Cache
+
+    hits = []
+
+    def fake_http(method, url, **kw):
+        hits.append(url)
+        if "/ws/2/recording/" in url:
+            return {**REC}
+        return {"recordings": [{**REC, "score": 100}]} if "finch" in url.lower() else {"recordings": []}
+
+    monkeypatch.setattr(musicbrainz, "http_json", fake_http)
+    clock = [1000.0]
+    cache = Cache(str(tmp_path / "t.db"), now=lambda: clock[0])
+    mb = MusicBrainz(MBConfig(contact="x", interval_s=0), cache)
+    first = mb.find("Ada Lark & Ben Finch", "Finch Lark")
+    n = len(hits)
+    assert mb.find("Ada Lark & Ben Finch", "Finch Lark").mbid == first.mbid and len(hits) == n  # from the cache
+    assert mb.lookup(first.mbid).mbid == first.mbid and len(hits) == n  # filled in by the search
+    clock[0] += 31 * 86400
+    mb.find("Ada Lark & Ben Finch", "Finch Lark")
+    assert len(hits) > n  # expired after 30 days
+    # nothing found: remembered for 3 days only
+    mb.find("Nobody", "Nothing")
+    m = len(hits)
+    clock[0] += 2 * 86400
+    mb.find("Nobody", "Nothing")
+    assert len(hits) == m
+    clock[0] += 2 * 86400
+    mb.find("Nobody", "Nothing")
+    assert len(hits) > m
