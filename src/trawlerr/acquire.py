@@ -113,7 +113,7 @@ class Acquirer:
         was shown), "decision" (the requester's answer, consumed here) and "rejected"
         ([user, file] pairs never to offer again)."""
         ctx = {} if ctx is None else ctx
-        artist, title = (req.get("artist") or "").strip(), (req.get("title") or "").strip()
+        artist, title = (req.get("artist") or "").strip(), matcher.tidy_title((req.get("title") or "").strip())
         timings, began = {}, self.clock()
         decision, proposal = ctx.pop("decision", None), ctx.pop("proposal", None)
         if decision and not proposal:
@@ -421,7 +421,9 @@ class Acquirer:
             except HttpError as e:
                 # slskd gives up after 5 s when the uploader's computer is slow to answer;
                 # common on Soulseek, and often fine a moment later
-                if "timed out" in (e.body or "").lower() and attempt < 2 and self.clock() < deadline:
+                body = (e.body or "").lower()
+                slow = "timed out" in body or "failed to connect" in body or "failed to establish" in body
+                if slow and attempt < 2 and self.clock() < deadline:
                     log.info("connecting to %s timed out; trying again", cand.username)
                     self.sleep(5)
                     continue

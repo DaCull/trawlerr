@@ -130,3 +130,19 @@ def test_dance_mixes():
     assert not matcher.is_match(t, dp, r"Example Duo\Example Duo - Again Tonight (Other DJ Rework).mp3")
     assert matcher.is_match(t, dp, r"Example Duo\Second Album\01 - Again Tonight (Original Mix).flac")
     assert matcher.is_match(t, dp, r"Example Duo\Second Album\01 - Again Tonight.flac")
+
+
+def test_streaming_style_version_titles():
+    assert matcher.tidy_title("Night Drive - Someone Remix") == "Night Drive (Someone Remix)"
+    assert matcher.tidy_title("Night Drive - Alternative Version") == "Night Drive (Alternative Version)"
+    assert matcher.tidy_title("Night Drive - 2011 Remaster") == "Night Drive"
+    assert matcher.tidy_title("Night Drive - Remastered 2009") == "Night Drive"
+    assert matcher.tidy_title("Movement I - Allegro") == "Movement I - Allegro"  # part of the title
+    band = ["Example Band"]
+    remix = "Night Drive (Someone Remix)"
+    assert matcher.is_match(remix, band, r"Example Band\Singles\Example Band - Night Drive (Someone Remix).mp3")
+    # asking for a remix: the plain song won't do
+    assert not matcher.is_match(remix, band, r"Example Band\First Album\03 - Night Drive.flac")
+    alt = "Night Drive (Alternative Version)"
+    assert matcher.is_match(alt, band, r"Example Band\Rarities\Night Drive (Alternative Version).flac")
+    assert not matcher.is_match("Night Drive", band, r"Example Band\Rarities\Night Drive (Alternate Take).flac")

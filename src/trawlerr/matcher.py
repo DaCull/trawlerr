@@ -38,6 +38,8 @@ VARIANT_WORDS = {
     "flip",
     "mashup",
     "vip",
+    "alternate",
+    "alternative",
 }
 
 # filename words that say nothing about which recording it is
@@ -46,6 +48,26 @@ NOISE_WORDS = {
     "clean", "deluxe", "edition", "album", "lp", "cd", "disc", "hd", "hq", "hi", "res", "bit", "khz",
     "flac", "mp3", "web", "original", "digital",
 }  # fmt: skip
+
+
+REMASTER_WORDS = {"remaster", "remastered", "digital", "digitally", "version", "edition", "mono", "stereo"}
+VERSION_HINTS = VARIANT_WORDS | {"mix", "version", "edit", "feat", "ft", "featuring", "with", "take", "recorded"}
+
+
+def tidy_title(title):
+    """Streaming services name versions with a dash: 'Song - Someone Remix',
+    'Song - Alternative Version', 'Song - 2011 Remaster'. Files use brackets, so
+    'Song (Someone Remix)'; a remaster note is dropped (same recording). A dash
+    followed by anything else is left alone: it may be part of the title."""
+    head, sep, tail = (title or "").rpartition(" - ")
+    if not sep or not head.strip():
+        return title
+    ws = norm(tail).split()
+    if any(w in ("remaster", "remastered") for w in ws) and all(w.isdigit() or w in REMASTER_WORDS for w in ws):
+        return head.strip()
+    if set(ws) & VERSION_HINTS:
+        return f"{head.strip()} ({tail.strip()})"
+    return title
 
 
 def title_segment(base):
@@ -156,6 +178,9 @@ def is_match(rec_title, rec_artist, filename, albums=()):
     known = [rec_title, *names, *albums]
     if asked & LIVE_WORDS:  # a live version was asked for: the path has to say so
         return is_live_path(filename, [*names, *albums, bare_title(rec_title)])
+    wanted = asked & VARIANT_WORDS  # likewise a remix, an alternate take ...
+    if wanted and not wanted <= set(path.split()):
+        return False
     if is_live_path(filename, known):
         return False
     words_ = set(path.split())
