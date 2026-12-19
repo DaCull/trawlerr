@@ -3,7 +3,7 @@
 from .acquire import Acquirer
 from .jobs import Jobs
 from .library import make_library
-from .musicbrainz import MusicBrainz
+from .musicbrainz import Cache, MusicBrainz
 from .navidrome import Navidrome
 from .slskd import Slskd
 
@@ -12,7 +12,7 @@ class App:
     def __init__(self, cfg, *, mb=None, slskd=None, library=None, navidrome=None, **acquirer_kw):
         self.cfg = cfg
         self.api_key = cfg.server.api_key
-        self.mb = mb or MusicBrainz(cfg.musicbrainz)
+        self.mb = mb or MusicBrainz(cfg.musicbrainz, Cache(cfg.server.database))
         self.slskd = slskd or Slskd(cfg.slskd)
         self.library = library or make_library(cfg.library)
         self.navidrome = navidrome or Navidrome(cfg.navidrome)
@@ -50,6 +50,12 @@ class App:
         from .musicbrainz import Recording
 
         title = tidy_title(title) if title else title
+        if artist and title and not mbid:
+            # owned under the name as given? Then MusicBrainz isn't needed (fast re-imports)
+            owned = self.library.find(artist, title)
+            if owned:
+                song = self.acquirer._song_id(Recording(None, title, artist))
+                return {"in_library": True, "matched_by": owned.how, "navidrome_id": song}
         rec = self.mb.identify(artist, title, mbid, length, album, isrc)
         a, t, m = (rec.artist, rec.display_title, rec.mbid) if rec else (artist, title, None)
         owned = self.library.find(a or "", t or "", m)

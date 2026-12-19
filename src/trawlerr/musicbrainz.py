@@ -1,13 +1,18 @@
 """MusicBrainz: identify a recording, and the album it first appeared on."""
 
 import difflib
+import json
 import re
+import sqlite3
+import threading
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 
 from . import __version__
 from .util import HttpError, RateLimiter, bare_title, http_json, norm, split_artists
 
+LOOKUP_INC = "artist-credits+releases+release-groups"
 ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 TYPE_RANK = {"Album": 0, "EP": 1, "Single": 2}
@@ -166,19 +171,69 @@ def first_album(releases):
     return min(releases, key=key) if releases else None
 
 
+class Cache:
+    """MusicBrainz answers kept for a while (in trawlerr's own database): MusicBrainz
+    allows about one request a second, and a plan followed by its apply, or a
+    re-import, asks the same things again."""
+
+    SCHEMA = "CREATE TABLE IF NOT EXISTS mb_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched REAL NOT NULL)"
+
+    def __init__(self, path, ttl_s=30 * 86400, empty_ttl_s=3 * 86400, now=time.time):
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.lock = threading.Lock()
+        self.ttl_s, self.empty_ttl_s, self.now = ttl_s, empty_ttl_s, now
+        with self.lock:
+            self.conn.execute(self.SCHEMA)
+            self.conn.commit()
+
+    def get(self, key):
+        with self.lock:
+            row = self.conn.execute("SELECT body, fetched FROM mb_cache WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        body = json.loads(row[0])
+        empty = isinstance(body, dict) and body.get("recordings") == []
+        return body if self.now() - row[1] <= (self.empty_ttl_s if empty else self.ttl_s) else None
+
+    def put(self, key, body):
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO mb_cache (key, body, fetched) VALUES (?, ?, ?)",
+                (key, json.dumps(body), self.now()),
+            )
+            self.conn.commit()
+
+
 class MusicBrainz:
-    def __init__(self, cfg):
+    def __init__(self, cfg, cache=None):
         self.base = cfg.url.rstrip("/")
         contact = cfg.contact or "unknown"
         self.headers = {"User-Agent": f"trawlerr/{__version__} ( {contact} )"}
         self.limit = RateLimiter(cfg.interval_s)
+        self.cache = cache
 
     def _get(self, path, params):
+        query = urllib.parse.urlencode(sorted({**params, "fmt": "json"}.items()))
+        key = f"{path}?{query}"
+        if self.cache and (hit := self.cache.get(key)) is not None:
+            return hit
         self.limit.wait()
-        url = f"{self.base}{path}?{urllib.parse.urlencode({**params, 'fmt': 'json'})}"
         # MusicBrainz answers 503 when this IP goes over ~1 request/s. nuLMD shares the IP,
         # so pause at least 2 s to leave room for its calls: 2, 3, 4 ... s, ~27 s in all.
-        return http_json("GET", url, headers=self.headers, retries=6, backoff=lambda n: n + 2, min_pause=2.0)
+        body = http_json(
+            "GET", f"{self.base}{key}", headers=self.headers, retries=6, backoff=lambda n: n + 2, min_pause=2.0
+        )
+        if self.cache and body is not None:
+            self.cache.put(key, body)
+            for rec in (body.get("recordings") or []) if isinstance(body, dict) else []:
+                if rec.get("id") and rec.get("releases"):  # so a later lookup by ID costs nothing
+                    self.cache.put(self._lookup_key(rec["id"]), rec)
+        return body
+
+    @staticmethod
+    def _lookup_key(mbid):
+        inc = urllib.parse.urlencode(sorted({"inc": LOOKUP_INC, "fmt": "json"}.items()))
+        return f"/ws/2/recording/{mbid}?{inc}"
 
     def _to_recording(self, rec):
         credit = rec.get("artist-credit") or []
@@ -202,7 +257,7 @@ class MusicBrainz:
         )
 
     def lookup(self, mbid):
-        rec = self._get(f"/ws/2/recording/{mbid}", {"inc": "artist-credits+releases+release-groups"})
+        rec = self._get(f"/ws/2/recording/{mbid}", {"inc": LOOKUP_INC})
         return self._to_recording(rec) if rec else None
 
     def find(self, artist, title, length_s=None, album=None):
