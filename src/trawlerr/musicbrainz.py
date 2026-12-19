@@ -1,0 +1,324 @@
+"""MusicBrainz: identify a recording, and the album it first appeared on."""
+
+import difflib
+import re
+import urllib.parse
+from dataclasses import dataclass, field
+
+from . import __version__
+from .util import RateLimiter, bare_title, http_json, norm, split_artists
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+TYPE_RANK = {"Album": 0, "EP": 1, "Single": 2}
+
+
+@dataclass
+class Recording:
+    mbid: str | None
+    title: str
+    artist: str  # the full credit, e.g. "Ada Lark & Ben Finch"
+    artist_mbids: list = field(default_factory=list)
+    length_s: float | None = None
+    album: str | None = None
+    album_mbid: str | None = None  # the release
+    releasegroup_mbid: str | None = None
+    albumartist: str | None = None
+    date: str | None = None
+    # each credited artist's name, whole ("Quill & Vellum" is one name), as credited and as listed
+    artist_names: list = field(default_factory=list)
+    # every release this recording is on, so a studio album called "Live ..." isn't taken for a concert
+    album_titles: list = field(default_factory=list)
+    disambiguation: str = ""  # MusicBrainz's note, e.g. "live, 1975-12-08: Madison Square Garden"
+
+    @property
+    def version(self):
+        """'Live', 'Demo', 'Radio Edit' ... when MusicBrainz marks this as another version."""
+        return version_label(self.disambiguation)
+
+    @property
+    def display_title(self):
+        """The title for the loose library: marked "(Live)" etc. when it's another
+        version and the title doesn't already say so, so a live copy can't pass for
+        the studio one."""
+        v = self.version
+        if v and not set(norm(v).split()) <= set(norm(self.title).split()):
+            return f"{self.title} ({v})"
+        return self.title
+
+    def tags(self):
+        """(key, value) pairs for the musefs store, in musefs/Picard key names."""
+        pairs = [("title", self.display_title), ("artist", self.artist)]
+        if self.album:
+            pairs.append(("album", self.album))
+        if self.albumartist:
+            pairs.append(("albumartist", self.albumartist))
+        if self.date:
+            pairs.append(("date", self.date))
+        if self.mbid:
+            pairs.append(("musicbrainz_trackid", self.mbid))
+        pairs += [("musicbrainz_artistid", a) for a in self.artist_mbids]
+        if self.album_mbid:
+            pairs.append(("musicbrainz_albumid", self.album_mbid))
+        if self.releasegroup_mbid:
+            pairs.append(("musicbrainz_releasegroupid", self.releasegroup_mbid))
+        return pairs
+
+
+def credit_phrase(credit):
+    return "".join(
+        (c.get("name") or c.get("artist", {}).get("name", "")) + (c.get("joinphrase") or "") for c in credit or []
+    ).strip()
+
+
+def credited_names(credit):
+    names = []
+    for c in credit or []:
+        for n in (c.get("name"), (c.get("artist") or {}).get("name")):
+            if n and n not in names:
+                names.append(n)
+    return names
+
+
+def lucene(s):
+    return re.sub(r'[+\-!(){}\[\]^"~*?:\\/&|]', " ", s or "").strip()
+
+
+VARIANT_WORDS = {
+    "live",
+    "remix",
+    "rmx",
+    "instrumental",
+    "karaoke",
+    "acoustic",
+    "demo",
+    "cover",
+    "rehearsal",
+    "reprise",
+    "acapella",
+    "edit",
+    "mix",
+    "version",
+    "session",
+    "sessions",
+    "unplugged",
+}
+
+
+# disambiguation words marking a recording other than the original studio one
+DISAMBIGUATION_WORDS = {
+    "live", "demo", "remix", "edit", "acoustic", "instrumental", "rehearsal", "outtake",
+    "alternate", "take", "session", "unplugged", "karaoke", "cover", "mono", "single", "radio",
+}  # fmt: skip
+
+
+VERSION_LABELS = [  # most specific first
+    ("radio edit", "Radio Edit"), ("live", "Live"), ("unplugged", "Unplugged"), ("demo", "Demo"),
+    ("acoustic", "Acoustic"), ("instrumental", "Instrumental"), ("remix", "Remix"), ("edit", "Edit"),
+    ("rehearsal", "Rehearsal"), ("outtake", "Outtake"), ("alternate", "Alternate Take"),
+]  # fmt: skip
+
+
+def version_label(disambiguation):
+    text = f" {norm(disambiguation)} "
+    return next((label for word, label in VERSION_LABELS if f" {word} " in text), None)
+
+
+def same_title(asked, found):
+    """The same recording title: equal, or equal once bracketed notes are dropped,
+    as long as the dropped notes don't mark a different version (Live, Remix ...)."""
+    if norm(asked) == norm(found):
+        return True
+    if bare_title(asked) != bare_title(found):
+        return False
+    extra = set(norm(found).split()) ^ set(norm(asked).split())
+    return not (extra & VARIANT_WORDS)
+
+
+def near_title(asked, found):
+    """Nearly the same title, for typos ("Mapel Leaf Rag"): close once bracketed notes
+    are dropped, and no word marking a different version on either side."""
+    a, f = bare_title(asked), bare_title(found)
+    if not a or not f or difflib.SequenceMatcher(None, a, f).ratio() < 0.85:
+        return False
+    return not ((set(norm(found).split()) ^ set(norm(asked).split())) & VARIANT_WORDS)
+
+
+def fuzzy_terms(title):
+    """Lucene terms allowing a typo or two in each word of 4+ letters."""
+    return " ".join(f"{w}~" if len(w) >= 4 else w for w in bare_title(title).split())
+
+
+def first_album(releases):
+    """The release a recording first appeared on, preferring official albums."""
+
+    def key(rel):
+        rg = rel.get("release-group") or {}
+        secondary = rg.get("secondary-types") or []
+        return (
+            0 if rel.get("status") in (None, "Official") else 1,
+            TYPE_RANK.get(rg.get("primary-type"), 3),
+            1 if ("Compilation" in secondary or "Live" in secondary) else 0,
+            rel.get("date") or "9999",
+        )
+
+    return min(releases, key=key) if releases else None
+
+
+class MusicBrainz:
+    def __init__(self, cfg):
+        self.base = cfg.url.rstrip("/")
+        contact = cfg.contact or "unknown"
+        self.headers = {"User-Agent": f"trawlerr/{__version__} ( {contact} )"}
+        self.limit = RateLimiter(cfg.interval_s)
+
+    def _get(self, path, params):
+        self.limit.wait()
+        url = f"{self.base}{path}?{urllib.parse.urlencode({**params, 'fmt': 'json'})}"
+        # MusicBrainz answers 503 when this IP goes over ~1 request/s. nuLMD shares the IP,
+        # so pause at least 2 s to leave room for its calls: 2, 3, 4 ... s, ~27 s in all.
+        return http_json("GET", url, headers=self.headers, retries=6, backoff=lambda n: n + 2, min_pause=2.0)
+
+    def _to_recording(self, rec):
+        credit = rec.get("artist-credit") or []
+        rel = first_album(rec.get("releases") or [])
+        rg = (rel or {}).get("release-group") or {}
+        albumartist = credit_phrase(rel.get("artist-credit")) if rel and rel.get("artist-credit") else None
+        return Recording(
+            mbid=rec["id"],
+            title=rec.get("title", ""),
+            artist=credit_phrase(credit),
+            artist_mbids=[c["artist"]["id"] for c in credit if c.get("artist", {}).get("id")],
+            length_s=(rec["length"] / 1000.0) if rec.get("length") else None,
+            album=(rel or {}).get("title"),
+            album_mbid=(rel or {}).get("id"),
+            releasegroup_mbid=rg.get("id"),
+            albumartist=albumartist or credit_phrase(credit),
+            date=(rel or {}).get("date") or rg.get("first-release-date"),
+            artist_names=credited_names(credit),
+            album_titles=sorted({r.get("title") for r in rec.get("releases") or [] if r.get("title")}),
+            disambiguation=rec.get("disambiguation") or "",
+        )
+
+    def lookup(self, mbid):
+        rec = self._get(f"/ws/2/recording/{mbid}", {"inc": "artist-credits+releases+release-groups"})
+        return self._to_recording(rec) if rec else None
+
+    def find(self, artist, title, length_s=None, album=None):
+        """Best recording for artist + title, or None if nothing clearly matches.
+
+        Tries the exact title first, then (if that finds nothing) a search that
+        tolerates typos, accepting only a nearly identical title by a credited artist."""
+        # Popular songs have dozens of live recordings with the same title; MusicBrainz
+        # marks them in the disambiguation ("live, 1975-11-19: ..."). Unless a version
+        # was asked for, leave those out of the search, and only fall back to them.
+        plain = not (set(norm(title).split()) & VARIANT_WORDS)
+        found = []
+        if album:  # "the one from that album": the surest way to pick among many
+            found = self._find(artist, title, length_s, fuzzy=False, album=album)
+        if not found:
+            found = self._find(artist, title, length_s, fuzzy=False, studio=plain)
+        if not found and plain:
+            found = self._find(artist, title, length_s, fuzzy=False)
+        if not found and fuzzy_terms(title):
+            found = self._find(artist, title, length_s, fuzzy=True, studio=plain)
+        if not found:
+            return None
+        rec = found[0]
+        if not rec.get("releases"):
+            return self.lookup(rec["id"])
+        return self._to_recording(rec)
+
+    def _find(self, artist, title, length_s, fuzzy, studio=False, album=None):
+        # the whole credit as typed, or any one of its names, in any order
+        names = [artist, *[n for n in split_artists(artist) if n != artist]]
+        if fuzzy:  # typos in the artist too ("Scot Joplin")
+            who = " OR ".join(f"artist:({fuzzy_terms(n)}) OR artistname:({fuzzy_terms(n)})" for n in names if lucene(n))
+        else:
+            who = " OR ".join(f'artist:"{lucene(n)}" OR artistname:"{lucene(n)}"' for n in names if lucene(n))
+        what = f"recording:({fuzzy_terms(title)})" if fuzzy else f'recording:"{lucene(title)}"'
+        query = f"{what} AND ({who})"
+        if album:
+            query += f' AND release:"{lucene(album)}"'
+        if studio:
+            # Many live recordings carry no note at all (a band's hundreds of official
+            # bootlegs), so also leave out recordings on live releases; and look further
+            # down the list, since the studio recording is easily outranked.
+            query += " AND NOT comment:(" + " OR ".join(sorted(DISAMBIGUATION_WORDS)) + ")"
+            query += " AND NOT secondarytype:live"
+        data = self._get("/ws/2/recording", {"query": query, "limit": 25 if studio else 10})
+        want_a = norm(artist)
+        good = []
+        for rec in data.get("recordings", []):
+            found = rec.get("title")
+            if not (near_title(title, found) if fuzzy else same_title(title, found)):
+                continue
+            credit = rec.get("artist-credit") or []
+            names_ = {norm(c.get("name")) for c in credit} | {norm(c.get("artist", {}).get("name")) for c in credit}
+            phrase = norm(credit_phrase(credit))
+            where = f" {want_a} "
+            credited = phrase == want_a or any(n and f" {n} " in where for n in names_) or want_a in phrase
+            if not credited and fuzzy:
+                credited = any(difflib.SequenceMatcher(None, want_a, n).ratio() >= 0.85 for n in {phrase, *names_} if n)
+            if not credited:
+                continue
+            if length_s and rec.get("length") and abs(rec["length"] / 1000.0 - length_s) > 10:
+                continue
+            good.append(rec)
+        if not good:
+            return []
+        asked = set(norm(title).split())
+
+        def rank(rec):
+            rels = rec.get("releases") or []
+            has_album = any(
+                (r.get("release-group") or {}).get("primary-type") == "Album" and r.get("status") in (None, "Official")
+                for r in rels
+            )
+            studio_album = any(
+                (r.get("release-group") or {}).get("primary-type") == "Album"
+                and not (r.get("release-group") or {}).get("secondary-types")
+                and r.get("status") in (None, "Official")
+                for r in rels
+            )
+            closeness = difflib.SequenceMatcher(None, bare_title(title), bare_title(rec.get("title"))).ratio()
+            live_only = bool(rels) and all(
+                "Live" in ((r.get("release-group") or {}).get("secondary-types") or []) for r in rels
+            )
+            other_version = (
+                bool(rec.get("video"))
+                or bool(set(norm(rec.get("disambiguation")).split()) & DISAMBIGUATION_WORDS - asked)
+                or (live_only and "live" not in asked)
+            )
+            return (
+                -round(closeness, 2),
+                other_version,  # a live/demo/edit recording only when nothing else fits
+                0 if studio_album else 1,
+                0 if has_album else 1,
+                -int(rec.get("score", 0)),
+                0 if rec.get("length") else 1,
+            )
+
+        return sorted(good, key=rank)
+
+    def alternatives(self, artist, title, length_s=None, limit=6, album=None):
+        """Recordings that fit, best first, with about a third of the list kept for
+        live and other versions: what a requester picks from when trawlerr's choice
+        isn't the one they meant. `album` narrows it to that release."""
+        if album:
+            found = self._find(artist, title, length_s, fuzzy=False, album=album)
+            return [self._to_recording(r) for r in found[:limit]]
+        studio = self._find(artist, title, length_s, fuzzy=False, studio=True)
+        seen = {r["id"] for r in studio}
+        other = [r for r in self._find(artist, title, length_s, fuzzy=False) if r["id"] not in seen]
+        keep = max(1, limit // 3) if other else 0
+        found = studio[: limit - min(keep, len(other))] + other
+        if not found and fuzzy_terms(title):
+            found = self._find(artist, title, length_s, fuzzy=True)
+        return [self._to_recording(r) for r in found[:limit]]
+
+    def identify(self, artist=None, title=None, mbid=None, length_s=None, album=None):
+        if mbid and UUID.fullmatch(mbid):
+            return self.lookup(mbid.lower())
+        if artist and title:
+            return self.find(artist, title, length_s, album)
+        return None

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trawlerr"
+version = "0.2.3"
+description = "Fetches individual tracks from Soulseek (via slskd) for bots and playlists"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# The musefs library backend (registering fetched files in a musefs store).
+musefs = ["python-musefs @ git+https://github.com/DaCull/musefs@fork/v1.3.1-dacull.1#subdirectory=contrib/python-musefs"]
+test = ["pytest>=8"]
+
+[project.scripts]
+trawlerr = "trawlerr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120

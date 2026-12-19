@@ -1,0 +1,104 @@
+"""Small shared helpers: name normalisation, rate limiting, JSON over HTTP."""
+
+import json
+import re
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def norm(text):
+    """Lower-case, accent-free, punctuation-free, single-spaced; '&' reads as 'and'."""
+    s = unicodedata.normalize("NFKD", text or "").casefold()
+    s = "".join(c for c in s if not unicodedata.combining(c)).replace("&", " and ")
+    return " ".join(re.sub(r"[^\w]+", " ", s).split())
+
+
+def bare_title(title):
+    """A title without bracketed notes such as (Remastered 2011) or [Live]."""
+    return norm(re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", title or ""))
+
+
+ARTIST_SPLIT = re.compile(r"\s*(?:&|,|\band\b|\bfeat\.?|\bft\.?|\bwith\b|\bx\b|\bvs\.?)\s*", re.IGNORECASE)
+
+
+def split_artists(artist):
+    """'A & B feat. C' -> ['A', 'B', 'C'], as written."""
+    return [p.strip() for p in ARTIST_SPLIT.split(artist or "") if norm(p)]
+
+
+def words(text):
+    return set(norm(text).split())
+
+
+class RateLimiter:
+    """At most one call per `interval` seconds, shared across threads."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def wait(self):
+        with self._lock:
+            delay = self.interval - (time.monotonic() - self._last)
+            if delay > 0:
+                time.sleep(delay)
+            self._last = time.monotonic()
+
+
+class HttpError(Exception):
+    def __init__(self, status, url, body=""):
+        super().__init__(f"HTTP {status} for {url}: {body[:200]}")
+        self.status, self.url, self.body = status, url, body
+
+
+def http_json(
+    method,
+    url,
+    *,
+    headers=None,
+    body=None,
+    timeout=60,
+    retries=0,
+    retry_on=(429, 500, 502, 503, 504),
+    backoff=None,
+    min_pause=0.0,
+):
+    """Send a request and decode a JSON answer (None for an empty body).
+
+    Retries the given statuses `retries` times, pausing as the server's Retry-After
+    says, else backoff(attempt) seconds (default 5, 10, 15 ... up to 60), never under min_pause."""
+    data = None if body is None else json.dumps(body).encode()
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, method=method, data=data, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else None
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")
+            if e.code in retry_on and attempt < retries:
+                time.sleep(max(min_pause, retry_pause(e.headers.get("Retry-After"), attempt, backoff)))
+                continue
+            raise HttpError(e.code, url, text) from None
+
+
+def retry_pause(retry_after, attempt, backoff=None):
+    try:
+        if retry_after is not None:
+            return min(60.0, max(0.0, float(retry_after)))
+    except ValueError:
+        pass
+    return backoff(attempt) if backoff else min(60, 5 * (attempt + 1))
+
+
+def with_query(url, **params):
+    params = {k: v for k, v in params.items() if v is not None}
+    return url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params) if params else url
