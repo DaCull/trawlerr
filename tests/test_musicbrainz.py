@@ -212,3 +212,28 @@ def test_album_hint_and_room_for_live_versions():
     alts = mb.alternatives("The Example Band", "Glass Harbor", limit=6)
     assert [a.mbid for a in alts] == ["s0", "s1", "s2", "s3", "l0", "l1"]  # a third kept for live versions
     assert [a.mbid for a in mb.alternatives("The Example Band", "Glass Harbor", album="Open Water")] == ["s3"]
+
+
+def test_isrc_lookup():
+    def recording(rid, length, disamb=""):
+        return {
+            **REC,
+            "id": rid,
+            "title": "Maple Leaf Rag",
+            "length": length * 1000,
+            "disambiguation": disamb,
+            "artist-credit": [{"name": "Scott Joplin", "artist": {"id": "sj", "name": "Scott Joplin"}}],
+        }
+
+    edit = recording("edit", 150, "radio edit")
+    far = recording("far", 300)
+    close = recording("close", 190)
+
+    def answer(path, q):
+        assert path == "/ws/2/isrc/USAB10000001" and "releases" in q["inc"]
+        return {"recordings": [edit, far, close]}
+
+    mb, _ = make(answer)
+    rec = mb.identify("Scott Joplin", "Maple Leaf Rag", isrc="us-ab1-00-00001", length_s=188)
+    assert rec.mbid == "close" and rec.identified_by == "isrc"
+    assert mb.by_isrc("not an isrc") is None

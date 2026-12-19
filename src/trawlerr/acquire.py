@@ -64,6 +64,7 @@ def info_of(rec):
         "album": rec.album,
         "length": rec.length_s,
         "version": rec.version,
+        "identified_by": rec.identified_by or None,
     }
 
 
@@ -154,14 +155,14 @@ class Acquirer:
         try:
             with self._timed(timings, "musicbrainz"):
                 rec = self.mb.identify(
-                    artist or None, title or None, req.get("mbid"), req.get("length"), req.get("album")
+                    artist or None, title or None, req.get("mbid"), req.get("length"), req.get("album"), req.get("isrc")
                 )
         except HttpError as e:
             log.warning("MusicBrainz lookup failed: %s", e)
             rec = None
         if rec is None:
             if not (artist and title):
-                return Result("not_found", "no such recording on MusicBrainz")
+                return Result("not_found", "no such recording on MusicBrainz (and no artist and title to search by)")
             rec = Recording(
                 mbid=None,
                 title=title,

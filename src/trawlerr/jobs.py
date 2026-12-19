@@ -32,7 +32,7 @@ FINAL = ("in_library", "fetched", "not_found", "failed", "expired", "cancelled")
 WAITING = "awaiting_review"
 MAX_TRACKS_PER_JOB = 500
 ACTIONS = ("accept", "pick", "another", "retry", "cancel", "reject")
-REQUEST_KEYS = ("artist", "title", "album", "mbid", "length")
+REQUEST_KEYS = ("artist", "title", "album", "mbid", "isrc", "length")
 
 
 class Conflict(Exception):
@@ -71,8 +71,8 @@ class Jobs:
         if len(tracks) > MAX_TRACKS_PER_JOB:
             raise ValueError(f"at most {MAX_TRACKS_PER_JOB} tracks per job")
         for t in tracks:
-            if not (t.get("mbid") or (t.get("artist") and t.get("title"))):
-                raise ValueError("each track needs an mbid, or an artist and a title")
+            if not (t.get("mbid") or t.get("isrc") or (t.get("artist") and t.get("title"))):
+                raise ValueError("each track needs an mbid, an isrc, or an artist and a title")
         job_id = uuid.uuid4().hex[:12]
         now = self.now()
         self._exec("INSERT INTO jobs (id, created, client) VALUES (?, ?, ?)", (job_id, now, client))
@@ -159,9 +159,9 @@ class Jobs:
             new = {k: body[k] for k in REQUEST_KEYS if body.get(k) is not None}
             if not new:
                 raise ValueError("retry needs new wording (artist, title, album) or an mbid")
-            req = new if new.get("mbid") else {**{k: v for k, v in req.items() if k != "mbid"}, **new}
-            if not (req.get("mbid") or (req.get("artist") and req.get("title"))):
-                raise ValueError("retry needs an mbid, or an artist and a title")
+            req = new if new.get("mbid") else {**{k: v for k, v in req.items() if k not in ("mbid", "isrc")}, **new}
+            if not (req.get("mbid") or req.get("isrc") or (req.get("artist") and req.get("title"))):
+                raise ValueError("retry needs an mbid, an isrc, or an artist and a title")
             ctx.pop("proposal", None)
             if "review" in body:
                 ctx["review"] = bool(body["review"])
