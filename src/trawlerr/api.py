@@ -50,7 +50,7 @@ def make_handler(app):
                         body.get("tracks") or [],
                         body.get("client"),
                         bool(body.get("review")),
-                        {k: body[k] for k in ("review_window", "on_timeout", "queue_wait") if k in body},
+                        {k: body[k] for k in ("review_window", "on_timeout", "queue_wait", "user") if k in body},
                     )
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)
@@ -74,7 +74,13 @@ def make_handler(app):
                     q = {k: v[0] for k, v in query.items()}
                     length = float(q["length"]) if q.get("length") else None
                     found = app.check(
-                        q.get("artist"), q.get("title"), q.get("mbid"), q.get("isrc"), length, q.get("album")
+                        q.get("artist"),
+                        q.get("title"),
+                        q.get("mbid"),
+                        q.get("isrc"),
+                        length,
+                        q.get("album"),
+                        q.get("user"),
                     )
                     return self._send(200, found)
                 if method == "GET" and path == "/api/v1/recordings":
@@ -106,6 +112,20 @@ def make_handler(app):
                     return self._send(200, app.lifecycle.remove(ids))
                 if method == "GET" and path == "/api/v1/lifecycle/removed":
                     return self._send(200, {"removed": app.lifecycle.removed()})
+                if method == "GET" and path == "/api/v1/albums":
+                    states = (query.get("state") or [None])[0]
+                    reqs = app.gate.requests(tuple(states.split(",")) if states else None)
+                    return self._send(200, {"albums": reqs, "room": app.gate.room(), "admin": app.gate.admin()})
+                m = re.fullmatch(r"/api/v1/albums/([0-9a-f]+)", path)
+                if method == "POST" and m:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(min(length, 100_000)) or b"{}")
+                    if body.get("action") not in ("approve", "reject"):
+                        raise ValueError('expected {"action": "approve" | "reject", "note"?}')
+                    out = app.gate.decide([m.group(1)], body["action"], body.get("by") or "admin", body.get("note"))
+                    if out["refused"]:
+                        return self._send(409, {"error": out["refused"][m.group(1)]})
+                    return self._send(200, app.gate.get(m.group(1)))
                 if method == "GET" and path == "/api/v1/loose":
                     since = float((query.get("since") or ["0"])[0])
                     return self._send(200, {"tracks": app.jobs.fetched_since(since)})

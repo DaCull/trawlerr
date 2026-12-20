@@ -101,4 +101,5 @@ def retry_pause(retry_after, attempt, backoff=None):
 
 def with_query(url, **params):
     params = {k: v for k, v in params.items() if v is not None}
-    return url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params) if params else url
+    # lists become repeated parameters (songId=a&songId=b), as the Subsonic API wants
+    return url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True) if params else url

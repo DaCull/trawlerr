@@ -91,5 +91,16 @@ class Navidrome:
         out = []
         for p in self._call("getPlaylists").get("playlists", {}).get("playlist", []) or []:
             entries = self._call("getPlaylist", id=p["id"]).get("playlist", {}).get("entry", []) or []
-            out.append({"id": p["id"], "name": p.get("name", ""), "songs": [e["id"] for e in entries]})
+            out.append(
+                {
+                    "id": p["id"],
+                    "name": p.get("name", ""),
+                    "owner": p.get("owner", ""),
+                    "songs": [e["id"] for e in entries],
+                }
+            )
         return out
+
+    def replace_playlist(self, playlist_id, song_ids):
+        """Set a playlist's songs, in order (only its owner may)."""
+        self._call("createPlaylist", playlistId=playlist_id, songId=list(song_ids))

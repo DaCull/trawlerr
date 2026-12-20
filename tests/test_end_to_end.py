@@ -969,3 +969,29 @@ def test_waiting_for_an_uploader_runs_out_or_is_cancelled(tmp_path, musefs_bin):
         assert app.jobs.sweep() == 0
     finally:
         stop()
+
+
+def test_requests_and_checks_for_a_user_respect_their_blocks(tmp_path, musefs_bin):
+    clock = [1_000_000.0]
+    base, _, s_state, stop = review_service(tmp_path, musefs_bin, clock)
+    app = s_state["app"]
+    with app.lifecycle.lock, app.lifecycle.conn:
+        app.lifecycle.conn.execute(
+            "INSERT INTO blocks (user, artist, title, mbid, rule, at) VALUES ('me', 'scott joplin', 'maple leaf rag', '', 'rated 1', 1)"
+        )
+    track = {"artist": "Scott Joplin", "title": "Maple Leaf Rag"}
+    try:
+        assert call(base, "POST", "/api/v1/requests", body={"user": "", "tracks": [track]})[0] == 400
+        _, job = call(base, "POST", "/api/v1/requests", body={"user": "me", "tracks": [track]})
+        (t,) = wait_settled(base, job["id"])["tracks"]
+        assert t["state"] == "blocked" and t["reason"] == "blocked for me (rated 1)"
+        _, found = call(base, "GET", "/api/v1/library/check?artist=Scott+Joplin&title=Maple+Leaf+Rag&user=me")
+        assert found["blocked"] and found["blocked_reason"] == "blocked for me (rated 1)"
+        _, found = call(base, "GET", "/api/v1/library/check?artist=Scott+Joplin&title=Maple+Leaf+Rag&user=guest")
+        assert "blocked" not in found
+        # someone else's request goes ahead
+        _, job = call(base, "POST", "/api/v1/requests", body={"user": "guest", "tracks": [track]})
+        (t,) = wait_settled(base, job["id"])["tracks"]
+        assert t["state"] == "fetched"
+    finally:
+        stop()

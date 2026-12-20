@@ -50,6 +50,11 @@ class FakeNav:
     def playlists(self):
         return self.playlists_.get(self.key, [])
 
+    def replace_playlist(self, playlist_id, songs):
+        for p in self.playlists_.get(self.key, []):
+            if p["id"] == playlist_id:
+                p["songs"] = list(songs)
+
     def scan(self):
         self.scans += 1
 
@@ -328,7 +333,7 @@ def test_navidrome_reads_every_song_in_pages():
             off, n = params["songOffset"], params["songCount"]
             return {"searchResult3": {"song": songs[off : off + n]}}
         if method == "getPlaylists":
-            return {"playlists": {"playlist": [{"id": "p", "name": "Quiet"}]}}
+            return {"playlists": {"playlist": [{"id": "p", "name": "Quiet", "owner": "me"}]}}
         if method == "getPlaylist":
             return {"playlist": {"entry": [{"id": "s1"}, {"id": "s3"}]}}
         return {"musicFolders": {"musicFolder": [{"id": 2, "name": "Loose tracks"}]}}
@@ -339,7 +344,9 @@ def test_navidrome_reads_every_song_in_pages():
     assert [p["songOffset"] for p in searches] == [0, 2, 4]
     assert all(p["query"] == '""' and p["musicFolderId"] == 2 for p in searches)
     assert nav.libraries() == [{"id": 2, "name": "Loose tracks"}]
-    assert nav.playlists() == [{"id": "p", "name": "Quiet", "songs": ["s1", "s3"]}]
+    assert nav.playlists() == [{"id": "p", "name": "Quiet", "owner": "me", "songs": ["s1", "s3"]}]
+    nav.replace_playlist("p", ["s3", "s1"])
+    assert calls[-1] == ("createPlaylist", {"playlistId": "p", "songId": ["s3", "s1"]})
 
 
 def test_api_and_cli(tmp_path, world, capsys):
@@ -370,9 +377,8 @@ def test_api_and_cli(tmp_path, world, capsys):
         assert "me: 11 songs, 4 played/rated/starred, 0 playlists" in out
         line = f"{track_id('/dl/3.mp3')}  Example Band - Old Silence: me: never played in 60 days; guest: never"
         assert line in out
-        assert (
-            "worth the whole album (not acted on yet):\n  Example Band - Day Drive: me: rated 1; guest: starred" in out
-        )
+        day = "  Example Band - Day Drive: me: rated 1; guest: starred  (no album: not identified on MusicBrainz)"
+        assert f"worth the whole album (see: trawlerr albums):\n{day}" in out
         assert "Example Band - Night Drive: for me" in out
         assert "2 tracks couldn't be judged" in out  # no fetch record for the renamed one here
         assert (
@@ -485,3 +491,100 @@ def test_two_stars_purge_without_blocking(world):
     assert played["verdicts"]["me"] == {"verdict": "purge", "rule": "rated 2"}
     assert played["decision"]["blocked_for"] == []
     assert ("me", "played once") not in {(b["user"], b["title"]) for b in lc.blocks()}
+
+
+def test_blocks_match_tags_wordings_mbid_and_one_of_the_artists(world, tmp_path):
+    from trawlerr.remembered import Remembered
+
+    lc, _, _, _ = world
+    lc.remembered = Remembered(str(tmp_path / "t.db"))
+    lc.remembered.remember("Example Band", "Night Drive (Single Version)", "/dl/1.mp3", 1.0)  # its request
+    lc.sync()
+    assert lc.blocked("me", "Example Band", "Night Drive")["rule"] == "rated 1"
+    assert lc.blocked("me", "Example Band & Guest Singer", "Night Drive")  # one of the credited names
+    assert lc.blocked("me", "example band", "Night Drive - Single Version")  # as it was requested
+    assert lc.blocked("guest", "Example Band", "Night Drive") is None  # mine, not theirs
+    assert lc.blocked("me", "Example Band", "Night Drive (Live)") is None
+    assert lc.blocked(None, "Example Band", "Night Drive") is None
+    with lc.lock, lc.conn:
+        lc.conn.execute("UPDATE blocks SET mbid = 'abc' WHERE title = 'night drive'")
+    assert lc.blocked("me", "Somebody Else", "Other Title", mbid="ABC")
+
+
+def test_a_blocked_track_isnt_fetched_for_that_user():
+    from trawlerr.acquire import Acquirer
+
+    class NoSearch:
+        def search(self, q):
+            raise AssertionError("searched for a blocked track")
+
+    acq = Acquirer(Config(), None, NoSearch(), None, None)
+    acq.blocked = lambda user, artist, title, mbid=None: {"rule": "rated 1"} if user == "me" else None
+    r = acq.acquire({"artist": "Example Band", "title": "Night Drive"}, ctx={"user": "me"})
+    assert r.state == "blocked" and r.reason == "blocked for me (rated 1)"
+
+
+def album_world(world, tmp_path, mode="propose"):
+    """Day Drive (starred by the guest) is upgraded: its album, already complete in
+    Lidarr, puts an album copy in the main library."""
+    from test_gate import FakeLidarr
+
+    from trawlerr.gate import Gate
+
+    lc, nav, lib, cfg = world
+    cfg.gate.loose_after_upgrade = mode
+    lib.tracks[1]["mbid"] = "rec-day"
+    nav.libraries_[0][1].append(song("m3", "Day Drive", 1, musicBrainzId="rec-day"))
+    nav.playlists_["guest-key"][0]["songs"].append("s2")  # Quiet: s4, s6, s2
+
+    class MB:
+        def album_for(self, mbid):
+            return {
+                "releasegroup": "rg-day",
+                "title": "Daylight",
+                "artist": "Example Band",
+                "artist_mbid": "ar",
+                "type": "Album",
+            }
+
+    lid = FakeLidarr()
+    lid._new("rg-day", files=10)
+    gate = Gate(cfg, MB(), lid, str(tmp_path / "g.db"), now=lambda: NOW)
+    lc.gate, gate.lifecycle = gate, lc
+    return lc, nav, lib, cfg, gate
+
+
+def test_a_superseded_loose_copy_moves_playlists_then_goes(world, tmp_path):
+    lc, nav, lib, _, gate = album_world(world, tmp_path)
+    lc.sync()
+    (req,) = gate.requests()
+    assert req["state"] == "held" and req["requested_by"] == ["guest"]
+    day = next(t for t in lc.decide()["upgrade"] if t["title"] == "Day Drive")
+    assert day["album"] == {"id": req["id"], "title": "Example Band - Daylight", "state": "held"}
+    assert lc.decide()["superseded"] == []  # not until the album is in
+
+    gate.decide([req["id"]], "approve")
+    assert gate.get(req["id"])["state"] == "owned"  # Lidarr had it complete
+    lc.sync()
+    (sup,) = lc.decide()["superseded"]
+    assert (sup["path"], sup["old_song"], sup["new_song"]) == ("/dl/2.mp3", "s2", "m3")
+    out = lc.remove([sup["id"]])
+    assert out["removed"][0]["reason"] == "superseded by the album Example Band - Daylight"
+    assert nav.playlists_["guest-key"][0]["songs"] == ["s4", "s6", "m3"]  # same place, album copy
+    assert lib.unregistered == ["/dl/2.mp3"]
+
+
+def test_superseded_copies_can_go_automatically_or_stay(world, tmp_path):
+    lc, nav, lib, _, gate = album_world(world, tmp_path, mode="remove")
+    gate.cfg.gate.hold = "none"
+    lc.sync()  # requested, sent (Lidarr already has it all): owned
+    lc.sync()  # and the loose copy goes
+    assert lib.unregistered == ["/dl/2.mp3"] and "m3" in nav.playlists_["guest-key"][0]["songs"]
+
+
+def test_keeping_superseded_copies(world, tmp_path):
+    lc, _, lib, _, gate = album_world(world, tmp_path, mode="keep")
+    gate.cfg.gate.hold = "none"
+    lc.sync()
+    lc.sync()
+    assert lc.decide()["superseded"] == [] and lib.unregistered == []

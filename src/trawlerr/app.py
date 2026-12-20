@@ -1,8 +1,10 @@
 """Wiring: build the backends from the config and hold them together."""
 
 from .acquire import Acquirer
+from .gate import Gate
 from .jobs import Jobs
 from .library import make_library
+from .lidarr import Lidarr
 from .lifecycle import Lifecycle
 from .musicbrainz import Cache, MusicBrainz
 from .navidrome import Navidrome
@@ -11,7 +13,7 @@ from .slskd import Slskd
 
 
 class App:
-    def __init__(self, cfg, *, mb=None, slskd=None, library=None, navidrome=None, **acquirer_kw):
+    def __init__(self, cfg, *, mb=None, slskd=None, library=None, navidrome=None, lidarr=None, **acquirer_kw):
         self.cfg = cfg
         self.api_key = cfg.server.api_key
         self.mb = mb or MusicBrainz(cfg.musicbrainz, Cache(cfg.server.database))
@@ -39,6 +41,14 @@ class App:
             cfg.server.database,
             **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
         )
+        self.lifecycle.remembered = self.remembered
+        if lidarr is None and cfg.lidarr.url and cfg.lidarr.api_key:
+            lidarr = Lidarr(cfg.lidarr)
+        self.gate = Gate(
+            cfg, self.mb, lidarr, cfg.server.database, **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {})
+        )
+        self.gate.lifecycle, self.lifecycle.gate = self.lifecycle, self.gate
+        self.acquirer.blocked = self.lifecycle.blocked
 
     def recordings(self, artist, title, limit=10, album=None):
         """MusicBrainz recordings that fit, best first, live and other versions
@@ -58,9 +68,22 @@ class App:
             for r in self.mb.alternatives(artist, title, limit=limit, album=album)
         ]
 
-    def check(self, artist=None, title=None, mbid=None, isrc=None, length=None, album=None):
+    def check(self, artist=None, title=None, mbid=None, isrc=None, length=None, album=None, user=None):
         """Is this recording already playable, and which recording is it? Downloads
-        nothing: what a requester uses to plan before fetching."""
+        nothing: what a requester uses to plan before fetching. With a user, also
+        whether they've blocked it (then it's left out of their playlists)."""
+        out = self._check(artist, title, mbid, isrc, length, album)
+        if user:
+            rec = out.get("recording") or {}
+            b = self.lifecycle.blocked(user, artist, title, mbid) or (
+                rec.get("mbid") and self.lifecycle.blocked(user, rec.get("artist"), rec.get("title"), rec["mbid"])
+            )
+            if b:
+                out["blocked"] = True
+                out["blocked_reason"] = f"blocked for {user} ({b.get('rule') or 'their rating'})"
+        return out
+
+    def _check(self, artist=None, title=None, mbid=None, isrc=None, length=None, album=None):
         from .acquire import info_of
         from .matcher import tidy_title
         from .musicbrainz import Recording

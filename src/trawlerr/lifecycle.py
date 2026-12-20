@@ -22,8 +22,9 @@ import threading
 import time
 from datetime import datetime
 
+from .matcher import tidy_title
 from .policy import DEFAULT_COMBINE, DEFAULT_RULES, Policy, View, combine, describe
-from .util import norm
+from .util import norm, split_artists
 
 log = logging.getLogger("trawlerr")
 
@@ -49,7 +50,7 @@ CREATE TABLE IF NOT EXISTS removed (
 );
 CREATE TABLE IF NOT EXISTS blocks (
     user TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, mbid TEXT, rule TEXT, at REAL NOT NULL,
-    song_id TEXT, PRIMARY KEY (user, artist, title)
+    song_id TEXT, aliases TEXT, PRIMARY KEY (user, artist, title)
 );
 """
 
@@ -92,12 +93,16 @@ def track_id(key):
 class Lifecycle:
     def __init__(self, cfg, navidrome, library, jobs, db_path, now=time.time):
         self.cfg, self.navidrome, self.library, self.jobs, self.now = cfg, navidrome, library, jobs, now
+        self.remembered = None  # set by App: the request wordings that fetched each loose file
+        self.gate = None  # set by App: album upgrades
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self._stop = threading.Event()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            if "aliases" not in {r[1] for r in self.conn.execute("PRAGMA table_info(blocks)")}:  # 0.4.x
+                self.conn.execute("ALTER TABLE blocks ADD COLUMN aliases TEXT")
 
     # -- policy ---------------------------------------------------------------------
     def policy(self, user=None):
@@ -162,7 +167,14 @@ class Lifecycle:
                     )
                 out[name or "owner"] = {"error": str(e)}
         try:
-            self.decide()  # keeps the block list current
+            report = self.decide()  # keeps the block list current
+            if self.gate and "upgrade" in report:
+                self.gate.run(report["upgrade"])
+                if self.cfg.gate.loose_after_upgrade == "remove":
+                    ids = [t["id"] for t in self.decide().get("superseded", [])]
+                    if ids:
+                        log.info("removing %d loose copies superseded by album upgrades", len(ids))
+                        self.remove(ids)
         except Exception:
             log.exception("judging tracks after the signals sync failed")
         return out
@@ -409,7 +421,24 @@ class Lifecycle:
         self._unblock(cleared)
         for songs, copies in twins.items():
             report["duplicates"] += self._duplicates(songs, copies, signals, member)
+        if self.gate:
+            self._album_view(report)
         return report
+
+    def _album_view(self, report):
+        """Each upgrade's album request, and loose copies superseded by an album."""
+        by_path = {t["path"]: r for r in self.gate.requests() for t in r["tracks"]}
+        for t in report["upgrade"]:
+            r = by_path.get(t.get("path"))
+            if r:
+                t["album"] = {"id": r["id"], "title": f"{r['artist']} - {r['title']}", "state": r["state"]}
+            elif t.get("path") and not t.get("mbid"):
+                t["album"] = {"state": "unknown", "why": "not identified on MusicBrainz"}
+        songs, _, _ = self._snapshot()
+        loose = resolve(self.cfg.lifecycle.loose_library, {s["library"] for s in songs})
+        here = {t["path"] for t in self.judged() if t.get("path")}
+        outside = [s for s in songs if s["library"] != loose]
+        report["superseded"] = [t for t in self.gate.superseded(outside) if t["path"] in here]
 
     @staticmethod
     def _duplicates(songs, copies, signals, member):
@@ -441,13 +470,39 @@ class Lifecycle:
         return out
 
     def _block(self, blocks, now):
+        rows = []
+        for user, t, rule in blocks:
+            # the words requests used for this file too ("Song (Single Version)" for a
+            # file tagged "Song (Single Edit)"), so the same words are blocked
+            words = self.remembered.wordings(t["path"]) if self.remembered and t.get("path") else []
+            key = (norm(t["artist"]), norm(t["title"]))
+            aliases = json.dumps(sorted({tuple(w) for w in words} - {key}))
+            rows.append((user, *key, t.get("mbid") or "", rule, now, t["navidrome_id"], aliases))
         with self.lock, self.conn:
-            for user, t, rule in blocks:
-                self.conn.execute(
-                    "INSERT INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user, artist, title) "
-                    "DO UPDATE SET mbid = excluded.mbid, rule = excluded.rule, song_id = excluded.song_id",
-                    (user, norm(t["artist"]), norm(t["title"]), t.get("mbid") or "", rule, now, t["navidrome_id"]),
-                )
+            self.conn.executemany(
+                "INSERT INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user, artist, title) "
+                "DO UPDATE SET mbid = excluded.mbid, rule = excluded.rule, song_id = excluded.song_id, "
+                "aliases = excluded.aliases",
+                rows,
+            )
+
+    def blocked(self, user, artist=None, title=None, mbid=None):
+        """The block that keeps this track from `user`, or None: by MusicBrainz ID, or
+        by title and an artist (any one credited name), as tagged or as requested."""
+        if not user:
+            return None
+        want_t = norm(tidy_title(title or ""))
+        want_names = {norm(a) for a in split_artists(artist or "")} | {norm(artist or "")}
+        for b in self.blocks(user):
+            if mbid and b["mbid"] and mbid.lower() == b["mbid"].lower():
+                return b
+            if not want_t:
+                continue
+            for a, t in [(b["artist"], b["title"]), *json.loads(b.get("aliases") or "[]")]:
+                names = {norm(x) for x in split_artists(a)} | {a}
+                if t == want_t and want_names & names:
+                    return b
+        return None
 
     def _unblock(self, keys):
         """Songs still here that a user no longer blocks (they changed their rating).
@@ -468,6 +523,7 @@ class Lifecycle:
         file deleted. Returns {"removed": [...], "refused": {id: why}}."""
         report = self.decide()
         current = {t["id"]: t for t in report.get("purge", [])}
+        current |= {t["id"]: {**t, "sup": True} for t in report.get("superseded", [])}
         current |= {t["id"]: {**t, "dup": True} for t in report.get("duplicates", []) if t["duplicate"] == "removable"}
         removed, refused = [], {}
         for i in ids:
@@ -478,12 +534,16 @@ class Lifecycle:
             if not t["path"]:
                 refused[i] = f"only loose tracks can be removed ({t['library']} is reported only)"
                 continue
+            if t.get("sup"):  # playlists move to the album copy first
+                self._repoint(t["old_song"], t["new_song"])
             try:
                 self.library.unregister(t["path"])
             except Exception as e:  # noqa: BLE001
                 refused[i] = str(e)
                 continue
-            if t.get("dup"):
+            if t.get("sup"):
+                reason = f"superseded by the album {t['album']}"
+            elif t.get("dup"):
                 reason = f"duplicate of {t['keep']}"
             else:
                 reason = "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items())
@@ -499,6 +559,23 @@ class Lifecycle:
             except Exception as e:  # noqa: BLE001 - Navidrome catches up at its next scan
                 log.info("Navidrome scan after removal failed: %s", e)
         return {"removed": removed, "refused": refused}
+
+    def _repoint(self, old, new):
+        """Every user's own playlists: the album copy in place of the loose one."""
+        if not old:
+            return
+        for name, nav in self.users():
+            try:
+                me = name or nav.username()
+                for p in nav.playlists():
+                    if old not in p["songs"] or (p.get("owner") and p["owner"] != me):
+                        continue
+                    songs = [new if s == old else s for s in p["songs"]]
+                    songs = [s for i, s in enumerate(songs) if s != new or songs.index(new) == i]  # once
+                    nav.replace_playlist(p["id"], songs)
+                    log.info("playlist %s (%s): %s now points at the album copy", p["name"], me, old)
+            except Exception as e:  # noqa: BLE001 - reckonerr's next sync re-points its own anyway
+                log.warning("re-pointing %s's playlists failed: %s", name or "the owner", e)
 
     def removed(self, limit=200):
         with self.lock:

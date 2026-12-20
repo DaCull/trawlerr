@@ -105,6 +105,7 @@ class Acquirer:
         self.mb, self.slskd, self.library, self.navidrome = mb, slskd, library, navidrome
         self.clock, self.sleep, self.now = clock, sleep, now
         self.remembered = None  # set by App: which file answered which request wording
+        self.blocked = None  # set by App: (user, artist, title, mbid) -> the block, or None
         self._scan_lock = threading.Lock()
         self._keys_lock = threading.Lock()
         self._key_locks = {}
@@ -158,7 +159,20 @@ class Acquirer:
         )
         return result
 
+    def _block_for(self, ctx, artist, title, mbid=None):
+        user = ctx.get("user")
+        if not (user and self.blocked):
+            return None
+        b = self.blocked(user, artist, title, mbid)
+        if b:
+            return Result("blocked", f"blocked for {user} ({b.get('rule') or 'their rating'})")
+        return None
+
     def _acquire_timed(self, req, artist, title, progress, timings, ctx):
+        # Blocked for the user it's fetched for? Then nothing else matters.
+        blocked = self._block_for(ctx, artist, title, req.get("mbid"))
+        if blocked:
+            return blocked
         # Owned under the name as typed? Then MusicBrainz isn't needed at all. The title
         # must match in full, so "Song (Live)" still doesn't count as "Song".
         if artist and title and not req.get("mbid"):
@@ -197,6 +211,10 @@ class Acquirer:
                 albumartist=artist,
             )
             progress("not on MusicBrainz; using the request as given")
+        blocked = rec.mbid and self._block_for(ctx, rec.artist, rec.display_title, rec.mbid)
+        if blocked:
+            blocked.recording = info_of(rec)
+            return blocked
         with self._lock_for(key_of(rec)):  # the same track asked for twice at once is fetched once
             owned = self._owned(rec, timings)
             if owned:

@@ -1,0 +1,92 @@
+"""Lidarr (API v1): just what album upgrades need. An artist new to Lidarr is added
+unmonitored (no new albums, no search), with only the wanted album monitored; then
+that album is searched for. Lidarr's own settings (indexers, download client, the
+musefs import script) do the rest."""
+
+from .util import http_json, with_query
+
+
+class Lidarr:
+    def __init__(self, cfg):
+        self.base = cfg.url.rstrip("/") + "/api/v1"
+        self.headers = {"X-Api-Key": cfg.api_key}
+        self.cfg = cfg
+
+    def _get(self, path, **params):
+        return http_json("GET", with_query(self.base + path, **params), headers=self.headers, retries=2)
+
+    def _send(self, method, path, body):
+        return http_json(method, self.base + path, headers=self.headers, body=body, retries=1)
+
+    # -- reading ------------------------------------------------------------------------
+    def album(self, releasegroup):
+        """The album Lidarr has for a MusicBrainz release group, or None."""
+        found = self._get("/album", foreignAlbumId=releasegroup) or []
+        return found[0] if found else None
+
+    def artist(self, artist_mbid):
+        found = self._get("/artist", mbId=artist_mbid) or []
+        return found[0] if found else None
+
+    @staticmethod
+    def complete(album):
+        """Every track of the album has a file."""
+        st = (album or {}).get("statistics") or {}
+        return bool(st.get("trackFileCount")) and st.get("trackFileCount", 0) >= st.get("totalTrackCount", 1)
+
+    def _defaults(self):
+        """(root folder path, quality profile ID, metadata profile ID): the configured
+        ones (by name or path), else the root folder's defaults."""
+        roots = self._get("/rootfolder") or []
+        if not roots:
+            raise RuntimeError("Lidarr has no root folder")
+        root = (
+            next((r for r in roots if r.get("path") == self.cfg.root_folder), None)
+            if self.cfg.root_folder
+            else roots[0]
+        )
+        if root is None:
+            raise RuntimeError(f"Lidarr has no root folder {self.cfg.root_folder}")
+        quality, metadata = root.get("defaultQualityProfileId"), root.get("defaultMetadataProfileId")
+        if self.cfg.quality_profile:
+            quality = self._profile("/qualityprofile", self.cfg.quality_profile)
+        if self.cfg.metadata_profile:
+            metadata = self._profile("/metadataprofile", self.cfg.metadata_profile)
+        return root["path"], quality, metadata
+
+    def _profile(self, path, name):
+        for p in self._get(path) or []:
+            if p.get("name", "").casefold() == name.casefold():
+                return p["id"]
+        raise RuntimeError(f"Lidarr has no profile called {name!r} ({path})")
+
+    # -- acting -------------------------------------------------------------------------
+    def add_artist(self, artist_mbid, releasegroup):
+        """Add an artist unmonitored, with just this album monitored and no search."""
+        found = self._get("/artist/lookup", term=f"lidarr:{artist_mbid}") or []
+        if not found:
+            raise RuntimeError(f"Lidarr can't find the artist {artist_mbid}")
+        root, quality, metadata = self._defaults()
+        artist = {
+            **found[0],
+            "rootFolderPath": root,
+            "qualityProfileId": quality,
+            "metadataProfileId": metadata,
+            "monitored": True,
+            "monitorNewItems": "none",
+            "addOptions": {"monitor": "none", "albumsToMonitor": [releasegroup], "searchForMissingAlbums": False},
+        }
+        return self._send("POST", "/artist", artist)
+
+    def add_album(self, releasegroup):
+        """Add one album to an artist Lidarr has but doesn't list it for (its metadata
+        profile left it out), monitored, without searching."""
+        found = self._get("/album/lookup", term=f"lidarr:{releasegroup}") or []
+        if not found:
+            raise RuntimeError(f"Lidarr can't find the album {releasegroup}")
+        album = {**found[0], "monitored": True, "addOptions": {"searchForNewAlbum": False}}
+        return self._send("POST", "/album", album)
+
+    def monitor_and_search(self, album_id):
+        self._send("PUT", "/album/monitor", {"albumIds": [album_id], "monitored": True})
+        self._send("POST", "/command", {"name": "AlbumSearch", "albumIds": [album_id]})
