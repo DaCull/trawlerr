@@ -84,31 +84,53 @@ Answers, `POST /api/v1/requests/{id}/tracks/{n}` with `{"action": ...}`:
 
 A late or misplaced answer gets `409` with the reason; a bad one `400`.
 
-## Library lifecycle: signals and cleanup
+## Library lifecycle: signals, policy and cleanup
 
 trawlerr reads what each user thinks of tracks from Navidrome, as that user (their
-own API key): every song with their play count, last play, rating and star, per
-library, and the songs in their playlists. Stars and ratings of 4 or 5 are likes;
-a rating of 1 is a dislike. This runs when the service starts and then hourly
-(`[lifecycle] signals_every_s`). With no `[[users]]` listed, the user
-`[navidrome].api_key` belongs to is the only one.
+own API key): every song with their play count, last play, rating and star, the
+songs in their playlists, and which libraries they can see. This runs when the
+service starts and then hourly (`[lifecycle] signals_every_s`). With no
+`[[users]]` listed, the user `[navidrome].api_key` belongs to is the only one.
 
-The cleanup report proposes loose tracks nobody seems to want:
+**The policy** is data, in the config, so it can be tuned (and one day shown as a
+matrix in a settings page). Per user, rules are checked in order; the first whose
+conditions all hold gives that user's verdict on a track: `upgrade` (worth the
+whole album; implies keep), `keep`, `purge`, `block` (purge, and don't fetch it
+again for this user) or `none`. Conditions: `starred`, `rating_min`, `rating_max`,
+`unrated`, `plays_min`, `plays_max`, `never_played`, `days_added_min`,
+`days_added_max`, `days_since_played_min`, and `in_playlist` (`any`, `active`,
+`none`, `no_active`; a playlist is active when something in it was played within
+`playlist_active_days`). A user can have their own rules instead of the default
+ones.
 
-- rated `dislike_rating` (1) or lower by someone, or
-- in the library for `unplayed_days` (60) or more, never played by anyone, and in
-  nobody's playlist.
+The verdicts of the users who can see a track are then combined, per verdict
+(`[lifecycle] combine`): by default keep and upgrade win if any user says so,
+purge needs every one of them (block counts as purge), and blocks are kept per
+user, never combined, so one user's dislike doesn't stop another getting a song.
+While a user's signals can't be read, nothing is purged.
 
-A track anyone likes is never proposed. Only loose tracks (trawlerr's own
-downloads) are ever considered, never the main library. Loose tracks that can't be
-matched to a Navidrome song (not scanned yet, or two copies with the same tags)
-are listed as unjudged rather than guessed at. Nothing is removed until you name
-tracks by their ID from the report; removing takes the track out of the loose
-store, deletes the file and rescans Navidrome, and is logged.
+The default rules: starred, rated 4+ or played 5+ times: upgrade; rated 1: block;
+in a playlist played lately, or played at all: keep; never played in 60 days:
+purge. `trawlerr cleanup --policy` shows what's in effect.
+
+**Libraries**: signals are read from `read_libraries` (all by default) and tracks
+in `judge_libraries` (the loose library by default) are judged. Only loose tracks
+(trawlerr's own downloads) can ever be removed; other judged libraries are
+reported only. Loose tracks that can't be matched to a Navidrome song (not scanned
+yet, or two copies with the same tags) are listed as unjudged rather than guessed
+at.
+
+**Acting**: nothing is removed until you name tracks from the report by ID, and
+only tracks it currently proposes purging; removing takes the track out of the
+loose store, deletes the file, rescans Navidrome and is logged. Upgrades and blocks
+are reported, not acted on yet (album upgrades will go through the tracker gate;
+blocks will keep a user's requests from fetching a track again). A block is lifted
+only by the song that caused it (the user changes their rating).
 
 ```sh
-trawlerr cleanup             # the report
+trawlerr cleanup             # the report: to purge, worth the album, blocked, unjudged
 trawlerr cleanup --sync      # read Navidrome first
+trawlerr cleanup --policy    # the rules and settings in effect
 trawlerr cleanup --remove 1a2b3c4d5e 6f7a8b9c0d
 ```
 
@@ -125,10 +147,12 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |
 | `GET /api/v1/library/check?artist=&title=&album=&length=&isrc=&mbid=` | Which recording is it (`recording`, with `identified_by`: mbid, isrc or name) and is it already playable (`in_library`, `navidrome_id`)? Downloads nothing; for planning. |
 | `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
-| `GET /api/v1/lifecycle/signals` | Each user's last signals read (`syncs`), and every loose track with its Navidrome song, everyone's plays, ratings and stars, and the playlists it's in. |
+| `GET /api/v1/lifecycle/signals` | Each user's last signals read (`syncs`, with the libraries they see), and every judged track with its Navidrome song. |
 | `POST /api/v1/lifecycle/sync` | Read signals from Navidrome now. |
-| `GET /api/v1/lifecycle/cleanup` | The cleanup report: `proposed` (with `id` and `reasons`) and `unjudged`. |
-| `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those, if they're still proposed; returns `removed` and `refused`. |
+| `GET /api/v1/lifecycle/cleanup` | The report: `purge`, `upgrade` and `blocked` (each track with every user's `verdicts` and the rule behind them, and the combined `decision`), `unjudged`, and counts `kept` and `undecided`. |
+| `GET /api/v1/lifecycle/policy` | The rules, combining and libraries in effect, and the condition vocabulary. |
+| `GET /api/v1/lifecycle/blocks?user=` | The block list (per user). |
+| `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 
 ## Command line
@@ -138,7 +162,7 @@ trawlerr serve                                   # run the service
 trawlerr get "Scott Joplin - Maple Leaf Rag"
 trawlerr get --file wanted.txt                   # one "Artist - Title" per line
 trawlerr get --review "The Example Band - Night Drive"   # choose the file yourself, then keep or reject it
-trawlerr cleanup                                 # loose tracks nobody seems to want
+trawlerr cleanup                                 # what the lifecycle policy makes of tracks
 trawlerr check-config
 ```
 

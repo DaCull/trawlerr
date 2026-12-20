@@ -1,25 +1,27 @@
-"""The library lifecycle: what users think of tracks, and loose tracks to remove.
+"""The library lifecycle: what users think of tracks, and what to do about it.
 
 Signals come from Navidrome, read as each user (their own API key): every song
 with that user's play count, last play, rating and star, per library, plus the
-songs in their playlists. Likes are stars or high ratings; a dislike is a low
-rating (1 by default). They're stored in trawlerr's database and refreshed every
-`signals_every_s`.
+songs in their playlists and which libraries they can see. They're stored in
+trawlerr's database and refreshed every `signals_every_s`.
 
-Loose-store tracks are matched to their Navidrome songs (by the song ID trawlerr
-noted when it fetched the file, else by MusicBrainz ID, else by title and
-artist), and the cleanup report proposes ones nobody wants: disliked by someone
-and liked by nobody, or never played for `unplayed_days` and in nobody's
-playlist. Nothing is removed unless asked for by ID, and only proposed tracks
-can be. The main library is never touched."""
+Tracks in the judged libraries get a verdict from each user who can see them, by
+the policy's rules (policy.py), and the verdicts are combined: tracks to upgrade
+(fetch the album; not acted on yet), to purge, and blocks per user (recorded; not
+enforced on requests yet). Only loose-store tracks can actually be removed, only
+when proposed, and only when asked for by ID. Loose tracks are matched to their
+Navidrome songs by the song ID noted when trawlerr fetched them, else MusicBrainz
+ID, else title and artist; same-tagged copies aren't guessed."""
 
 import hashlib
+import json
 import logging
 import sqlite3
 import threading
 import time
 from datetime import datetime
 
+from .policy import DEFAULT_COMBINE, DEFAULT_RULES, Policy, View, combine, describe
 from .util import norm
 
 log = logging.getLogger("trawlerr")
@@ -39,10 +41,14 @@ CREATE TABLE IF NOT EXISTS nd_playlist_songs (
 );
 CREATE INDEX IF NOT EXISTS nd_playlist_song ON nd_playlist_songs (song_id);
 CREATE TABLE IF NOT EXISTS nd_sync (
-    user TEXT PRIMARY KEY, at REAL NOT NULL, songs INTEGER, playlists INTEGER, error TEXT
+    user TEXT PRIMARY KEY, at REAL NOT NULL, songs INTEGER, playlists INTEGER, libraries TEXT, error TEXT
 );
 CREATE TABLE IF NOT EXISTS removed (
     path TEXT NOT NULL, title TEXT, artist TEXT, reason TEXT, at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blocks (
+    user TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, mbid TEXT, rule TEXT, at REAL NOT NULL,
+    song_id TEXT, PRIMARY KEY (user, artist, title)
 );
 """
 
@@ -59,9 +65,9 @@ def when(iso):
         return None
 
 
-def track_id(path):
-    """A short stable ID for a loose track, to name it when removing."""
-    return hashlib.sha1(path.encode()).hexdigest()[:10]
+def track_id(key):
+    """A short stable ID for a judged track (its file path, or song ID), for removing."""
+    return hashlib.sha1(key.encode()).hexdigest()[:10]
 
 
 class Lifecycle:
@@ -74,6 +80,28 @@ class Lifecycle:
         with self.lock:
             self.conn.executescript(SCHEMA)
 
+    # -- policy ---------------------------------------------------------------------
+    def policy(self, user=None):
+        """The policy for one user: their own rules if they have some."""
+        lc = self.cfg.lifecycle
+        own = next((u.rules for u in self.cfg.users if u.name == user and u.rules), None)
+        return Policy(
+            rules=own or lc.rules or list(DEFAULT_RULES),
+            combine={**DEFAULT_COMBINE, **lc.combine},
+            playlist_active_days=lc.playlist_active_days,
+        )
+
+    def describe(self):
+        """The policy as data (for a settings page, or to check the config)."""
+        out = {"default": describe(self.policy())}
+        out["users"] = {u.name: describe(self.policy(u.name))["rules"] for u in self.cfg.users if u.rules}
+        out["libraries"] = {
+            "read": self.cfg.lifecycle.read_libraries or "all",
+            "judged": self.cfg.lifecycle.judge_libraries,
+            "removable": [self.cfg.lifecycle.loose_library],
+        }
+        return out
+
     # -- reading signals ------------------------------------------------------------
     def users(self):
         """[(name, Navidrome client as that user)]."""
@@ -82,40 +110,48 @@ class Lifecycle:
         return [(None, self.navidrome)]  # the owner of [navidrome].api_key; named at sync
 
     def sync(self):
-        """Read every user's signals now. Returns {user: summary or error}."""
+        """Read every user's signals now, then judge (keeping blocks current).
+        Returns {user: summary or error}."""
         out = {}
+        wanted = set(self.cfg.lifecycle.read_libraries)
         for name, nav in self.users():
             started = self.now()
             try:
                 name = name or nav.username() or "owner"
-                songs, user_rows, libs = [], [], {}
+                songs, user_rows, seen = [], [], []
                 for lib in nav.libraries():
-                    libs[str(lib["id"])] = lib["name"]
+                    seen.append(lib["name"])
+                    if wanted and lib["name"] not in wanted:
+                        continue
                     for s in nav.songs(lib["id"]):
                         songs.append((s, lib["name"]))
                         plays, rating, starred = s.get("playCount") or 0, s.get("userRating") or 0, s.get("starred")
                         if plays or rating or starred:
                             user_rows.append((name, s["id"], plays, when(s.get("played")), rating, when(starred)))
                 playlists = nav.playlists()
-                self._store(name, started, songs, user_rows, playlists)
+                self._store(name, started, songs, user_rows, playlists, seen)
                 out[name] = {"songs": len(songs), "with_signals": len(user_rows), "playlists": len(playlists)}
             except Exception as e:  # noqa: BLE001 - one user's failure doesn't stop the others
                 log.warning("reading %s's Navidrome signals failed: %s", name or "the owner", e)
-                with self.lock:
+                with self.lock, self.conn:
                     self.conn.execute(
-                        "INSERT OR REPLACE INTO nd_sync (user, at, error) VALUES (?, ?, ?)",
+                        "INSERT INTO nd_sync (user, at, error) VALUES (?, ?, ?) "
+                        "ON CONFLICT (user) DO UPDATE SET at = excluded.at, error = excluded.error",
                         (name or "owner", started, str(e)),
                     )
-                    self.conn.commit()
                 out[name or "owner"] = {"error": str(e)}
+        try:
+            self.decide()  # keeps the block list current
+        except Exception:
+            log.exception("judging tracks after the signals sync failed")
         return out
 
-    def _store(self, user, started, songs, user_rows, playlists):
+    def _store(self, user, started, songs, user_rows, playlists, libraries):
         with self.lock, self.conn:
-            for s, lib in songs:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO nd_songs (song_id, library, title, artist, mbid, created, synced) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO nd_songs (song_id, library, title, artist, mbid, created, synced) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
                     (
                         s["id"],
                         lib,
@@ -124,8 +160,10 @@ class Lifecycle:
                         s.get("musicBrainzId") or "",
                         when(s.get("created")),
                         started,
-                    ),
-                )
+                    )
+                    for s, lib in songs
+                ],
+            )
             self.conn.execute("DELETE FROM nd_user_songs WHERE user = ?", (user,))
             self.conn.executemany("INSERT INTO nd_user_songs VALUES (?, ?, ?, ?, ?, ?)", user_rows)
             self.conn.execute("DELETE FROM nd_playlist_songs WHERE user = ?", (user,))
@@ -138,13 +176,17 @@ class Lifecycle:
                 "DELETE FROM nd_songs WHERE synced < ?", (started - 2 * max(self.cfg.lifecycle.signals_every_s, 60),)
             )
             self.conn.execute(
-                "INSERT OR REPLACE INTO nd_sync (user, at, songs, playlists, error) VALUES (?, ?, ?, ?, NULL)",
-                (user, started, len(songs), len(playlists)),
+                "INSERT OR REPLACE INTO nd_sync (user, at, songs, playlists, libraries, error) "
+                "VALUES (?, ?, ?, ?, ?, NULL)",
+                (user, started, len(songs), len(playlists), json.dumps(libraries)),
             )
 
     def last_syncs(self):
         with self.lock:
-            return [dict(r) for r in self.conn.execute("SELECT * FROM nd_sync ORDER BY user")]
+            rows = [dict(r) for r in self.conn.execute("SELECT * FROM nd_sync ORDER BY user")]
+        for r in rows:
+            r["libraries"] = json.loads(r["libraries"]) if r.get("libraries") else []
+        return rows
 
     def start(self):
         """Read signals now and then every signals_every_s, in the background."""
@@ -163,22 +205,46 @@ class Lifecycle:
     def stop(self):
         self._stop.set()
 
-    # -- loose tracks and their signals -------------------------------------------
-    def loose(self):
-        """Every loose-store track with its Navidrome song and everyone's signals."""
+    # -- the tracks being judged ---------------------------------------------------
+    def _snapshot(self):
         with self.lock:
-            songs = [
-                dict(r)
-                for r in self.conn.execute(
-                    "SELECT * FROM nd_songs WHERE library = ?", (self.cfg.lifecycle.loose_library,)
-                )
-            ]
+            songs = [dict(r) for r in self.conn.execute("SELECT * FROM nd_songs")]
             signals = {}
             for r in self.conn.execute("SELECT * FROM nd_user_songs"):
-                signals.setdefault(r["song_id"], []).append(dict(r))
-            in_playlists = {}
-            for r in self.conn.execute("SELECT user, playlist, song_id FROM nd_playlist_songs"):
-                in_playlists.setdefault(r["song_id"], []).append(f"{r['playlist']} ({r['user']})")
+                signals.setdefault(r["song_id"], {})[r["user"]] = dict(r)
+            playlists = {}  # (user, playlist_id) -> {"name", "songs"}
+            for r in self.conn.execute("SELECT * FROM nd_playlist_songs"):
+                p = playlists.setdefault((r["user"], r["playlist_id"]), {"name": r["playlist"], "songs": []})
+                p["songs"].append(r["song_id"])
+        return songs, signals, playlists
+
+    def judged(self):
+        """Every track in the judged libraries: [{id, path (loose only), library, title,
+        artist, mbid, navidrome_id, added, matched, ambiguous}]."""
+        lc = self.cfg.lifecycle
+        songs, _, _ = self._snapshot()
+        out = []
+        if lc.loose_library in lc.judge_libraries:
+            out += self._loose_tracks([s for s in songs if s["library"] == lc.loose_library])
+        for s in songs:
+            if s["library"] in lc.judge_libraries and s["library"] != lc.loose_library:
+                out.append(
+                    {
+                        "id": track_id(s["song_id"]),
+                        "path": None,
+                        "library": s["library"],
+                        "title": s["title"],
+                        "artist": s["artist"],
+                        "mbid": s["mbid"],
+                        "navidrome_id": s["song_id"],
+                        "added": s["created"],
+                        "matched": True,
+                        "ambiguous": False,
+                    }
+                )
+        return out
+
+    def _loose_tracks(self, songs):
         by_id = {s["song_id"]: s for s in songs}
         by_mbid, by_name = {}, {}
         for s in songs:
@@ -186,14 +252,13 @@ class Lifecycle:
                 by_mbid.setdefault(s["mbid"].lower(), []).append(s)
             by_name.setdefault((norm(s["title"]), norm(s["artist"])), []).append(s)
         known = self.jobs.song_ids_by_path() if self.jobs else {}
-
-        out, taken = [], set()
-        tracks = self.library.loose_tracks()
+        tracks, taken = self.library.loose_tracks(), set()
         for t in tracks:  # the song ID noted at fetch time first: exact
             sid = known.get(t["path"])
             t["song"] = by_id.get(sid) if sid and sid not in taken else None
             if t["song"]:
                 taken.add(sid)
+        out = []
         for t in tracks:
             if not t["song"]:
                 pool = by_mbid.get(t["mbid"].lower(), []) if t["mbid"] else []
@@ -205,72 +270,146 @@ class Lifecycle:
                     taken.add(free[0]["song_id"])
                 elif len(pool) > 1:
                     t["ambiguous"] = True
-            sid = t["song"]["song_id"] if t["song"] else None
+            song = t["song"]
             out.append(
                 {
                     "id": track_id(t["path"]),
                     "path": t["path"],
+                    "library": self.cfg.lifecycle.loose_library,
                     "title": t["title"],
                     "artist": t["artist"],
-                    "navidrome_id": sid,
-                    "added": t["song"]["created"] if t["song"] else None,
-                    "signals": signals.get(sid, []) if sid else [],
-                    "playlists": in_playlists.get(sid, []) if sid else [],
-                    "matched": bool(sid),
+                    "mbid": t["mbid"],
+                    "navidrome_id": song["song_id"] if song else None,
+                    "added": song["created"] if song else None,
+                    "matched": bool(song),
                     "ambiguous": t.get("ambiguous", False),
                 }
             )
         return out
 
-    # -- the cleanup report -----------------------------------------------------------
-    def proposals(self):
-        """Loose tracks nobody seems to want, each with its reasons; plus the tracks
-        that couldn't be judged (not matched to a Navidrome song)."""
-        lc = self.cfg.lifecycle
+    # -- deciding -----------------------------------------------------------------------
+    def decide(self):
+        """Judge every track: each user's verdict and what they add up to. Also keeps
+        the per-user block list current. Returns the report."""
         now = self.now()
-        synced = [r for r in self.last_syncs() if not r.get("error")]
-        proposed, unjudged = [], []
-        if not synced:
-            return {"proposed": [], "unjudged": [], "note": "no signals read from Navidrome yet"}
-        for t in self.loose():
-            if not t["matched"]:
-                unjudged.append({**t, "why": "two copies with the same tags" if t["ambiguous"] else "not in Navidrome"})
-                continue
-            liked_by = [s["user"] for s in t["signals"] if s["starred"] or s["rating"] >= lc.like_rating]
-            if liked_by:
-                continue
-            reasons = [
-                f"rated {s['rating']} by {s['user']}" for s in t["signals"] if 0 < s["rating"] <= lc.dislike_rating
-            ]
-            plays = sum(s["play_count"] for s in t["signals"])
-            age = (now - t["added"]) / DAY if t["added"] else None
-            if not plays and not t["playlists"] and age is not None and age >= lc.unplayed_days:
-                reasons.append(f"never played in {int(age)} days, in no playlist")
-            if reasons:
-                proposed.append({**t, "reasons": reasons, "plays": plays})
-        return {"proposed": proposed, "unjudged": unjudged, "signals_read": max(r["at"] for r in synced)}
+        syncs = self.last_syncs()
+        if not any(not r.get("error") for r in syncs):
+            return {"note": "no signals read from Navidrome yet"}
+        _, signals, playlists = self._snapshot()
+        order = {u.name: i for i, u in enumerate(self.cfg.users)}  # reports list users as configured
+        syncs.sort(key=lambda r: (order.get(r["user"], len(order)), r["user"]))
+        good = {r["user"]: set(r["libraries"]) for r in syncs if not r.get("error")}
+        failed = [r["user"] for r in syncs if r.get("error")]
+        active_days = self.cfg.lifecycle.playlist_active_days
+        active, member = {}, {}  # (user, playlist) -> bool; (user, song) -> [playlist keys]
+        for key, p in playlists.items():
+            user = key[0]
+            last = max((signals.get(s, {}).get(user, {}).get("last_played") or 0 for s in p["songs"]), default=0)
+            active[key] = bool(last) and now - last <= active_days * DAY
+            for s in p["songs"]:
+                member.setdefault((user, s), []).append(key)
+        policies = {u: self.policy(u) for u in good}
 
+        report = {"purge": [], "upgrade": [], "blocked": [], "unjudged": [], "kept": 0, "undecided": 0}
+        report["signals_read"] = max(r["at"] for r in syncs if not r.get("error"))
+        if failed:
+            report["waiting_for"] = failed  # their signals failed: nothing is purged meanwhile
+        blocks, cleared = [], set()  # only the song that caused a block lifts it
+        for t in self.judged():
+            if not t["matched"]:
+                why = "two copies with the same tags" if t["ambiguous"] else "not in Navidrome (yet)"
+                report["unjudged"].append({**t, "why": why})
+                continue
+            sid = t["navidrome_id"]
+            verdicts = {}
+            for user, libs in good.items():
+                if t["library"] not in libs:
+                    continue  # can't see it: no say
+                sig = signals.get(sid, {}).get(user, {})
+                keys = member.get((user, sid), [])
+                view = View(
+                    rating=sig.get("rating", 0),
+                    starred=bool(sig.get("starred")),
+                    plays=sig.get("play_count", 0),
+                    last_played=sig.get("last_played"),
+                    added=t["added"],
+                    playlists=len(keys),
+                    active_playlists=sum(active[k] for k in keys),
+                )
+                v, rule = policies[user].verdict(view, now)
+                verdicts[user] = {"verdict": v, "rule": rule}
+            decision = combine(self.policy(), {u: v["verdict"] for u, v in verdicts.items()})
+            if decision["purge"] and failed:
+                decision["purge"] = False  # someone's signals are missing: they might want it
+            item = {**t, "verdicts": verdicts, "decision": decision}
+            item["playlists"] = sorted(
+                {f"{playlists[k]['name']} ({k[0]})" for u in verdicts for k in member.get((u, sid), [])}
+            )
+            if decision["purge"]:
+                report["purge"].append(item)
+            elif decision["upgrade"]:
+                report["upgrade"].append(item)
+            elif decision["keep"]:
+                report["kept"] += 1
+            else:
+                report["undecided"] += 1
+            if decision["blocked_for"]:
+                report["blocked"].append(item)
+                blocks += [(u, t, verdicts[u]["rule"]) for u in decision["blocked_for"]]
+            cleared |= {(u, sid) for u in verdicts if u not in decision["blocked_for"]}
+        self._block(blocks, now)
+        self._unblock(cleared)
+        return report
+
+    def _block(self, blocks, now):
+        with self.lock, self.conn:
+            for user, t, rule in blocks:
+                self.conn.execute(
+                    "INSERT INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user, artist, title) "
+                    "DO UPDATE SET mbid = excluded.mbid, rule = excluded.rule, song_id = excluded.song_id",
+                    (user, norm(t["artist"]), norm(t["title"]), t.get("mbid") or "", rule, now, t["navidrome_id"]),
+                )
+
+    def _unblock(self, keys):
+        """Songs still here that a user no longer blocks (they changed their rating).
+        Another copy of the same song being kept doesn't lift a block."""
+        with self.lock, self.conn:
+            self.conn.executemany("DELETE FROM blocks WHERE user = ? AND song_id = ?", sorted(keys))
+
+    def blocks(self, user=None):
+        with self.lock:
+            q, args = "SELECT * FROM blocks", ()
+            if user:
+                q, args = q + " WHERE user = ?", (user,)
+            return [dict(r) for r in self.conn.execute(q + " ORDER BY at DESC", args)]
+
+    # -- removing -----------------------------------------------------------------------
     def remove(self, ids):
-        """Remove proposed loose tracks by ID: out of the loose store, file deleted.
-        Returns {"removed": [...], "refused": {id: why}}."""
-        current = {t["id"]: t for t in self.proposals()["proposed"]}
+        """Remove tracks the report proposes purging, by ID: out of the loose store,
+        file deleted. Returns {"removed": [...], "refused": {id: why}}."""
+        report = self.decide()
+        current = {t["id"]: t for t in report.get("purge", [])}
         removed, refused = [], {}
         for i in ids:
             t = current.get(i)
             if not t:
-                refused[i] = "not a current proposal (run the report again)"
+                refused[i] = "not proposed for purging now (run the report again)"
+                continue
+            if not t["path"]:
+                refused[i] = f"only loose tracks can be removed ({t['library']} is reported only)"
                 continue
             try:
                 self.library.unregister(t["path"])
             except Exception as e:  # noqa: BLE001
                 refused[i] = str(e)
                 continue
+            reason = "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items())
             with self.lock, self.conn:
                 self.conn.execute(
                     "INSERT INTO removed VALUES (?, ?, ?, ?, ?)",
-                    (t["path"], t["title"], t["artist"], "; ".join(t["reasons"]), self.now()),
+                    (t["path"], t["title"], t["artist"], reason, self.now()),
                 )
-            removed.append({k: t[k] for k in ("id", "path", "title", "artist", "reasons")})
+            removed.append({"id": i, "path": t["path"], "title": t["title"], "artist": t["artist"], "reason": reason})
         if removed:
             try:
                 self.navidrome.scan()

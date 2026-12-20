@@ -85,11 +85,16 @@ def make_handler(app):
                     recs = app.recordings(q["artist"], q["title"], limit, q.get("album"))
                     return self._send(200, {"recordings": recs})
                 if method == "GET" and path == "/api/v1/lifecycle/signals":
-                    return self._send(200, {"syncs": app.lifecycle.last_syncs(), "tracks": app.lifecycle.loose()})
+                    return self._send(200, {"syncs": app.lifecycle.last_syncs(), "tracks": app.lifecycle.judged()})
                 if method == "POST" and path == "/api/v1/lifecycle/sync":
                     return self._send(200, {"users": app.lifecycle.sync()})
                 if method == "GET" and path == "/api/v1/lifecycle/cleanup":
-                    return self._send(200, app.lifecycle.proposals())
+                    return self._send(200, app.lifecycle.decide())
+                if method == "GET" and path == "/api/v1/lifecycle/policy":
+                    return self._send(200, app.lifecycle.describe())
+                if method == "GET" and path == "/api/v1/lifecycle/blocks":
+                    user = (query.get("user") or [None])[0]
+                    return self._send(200, {"blocks": app.lifecycle.blocks(user)})
                 if method == "POST" and path == "/api/v1/lifecycle/cleanup":
                     length = int(self.headers.get("Content-Length") or 0)
                     if length > 100_000:
