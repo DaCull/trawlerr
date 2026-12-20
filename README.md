@@ -109,9 +109,9 @@ purge needs every one of them (block counts as purge), and blocks are kept per
 user, never combined, so one user's dislike doesn't stop another getting a song.
 While a user's signals can't be read, nothing is purged.
 
-The default rules: starred, rated 4+ or played 5+ times: upgrade; rated 1: block;
-in a playlist played lately, or played at all: keep; never played in 60 days:
-purge. `trawlerr cleanup --policy` shows what's in effect.
+The default rules, in order: starred or rated 4+: upgrade; rated 1: block; rated
+2: purge (no block); played 5+ times: upgrade; in a playlist played lately, or
+played at all: keep; never played in 60 days: purge. `trawlerr cleanup --policy` shows what's in effect.
 
 **Libraries**: signals are read from `read_libraries` (all by default) and tracks
 in `judge_libraries` (the loose library by default) are judged. A name matches the

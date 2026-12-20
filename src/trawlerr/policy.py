@@ -65,11 +65,13 @@ class View:
     active_playlists: int = 0  # of those, played lately
 
 
-# what the owner chose (2026-12-20); a starting point, not a fixed behaviour
+# what the owner chose (2026-12-20); a starting point, not a fixed behaviour. A low
+# rating comes before plays and playlists: it's an explicit opinion
 DEFAULT_RULES = [
     Rule({"starred": True}, "upgrade", "starred"),
     Rule({"rating_min": 4}, "upgrade", "rated 4 or 5"),
     Rule({"rating_max": 1}, "block", "rated 1"),
+    Rule({"rating_max": 2}, "purge", "rated 2"),  # remove, but may be fetched again
     Rule({"plays_min": 5}, "upgrade", "played 5+ times"),
     Rule({"in_playlist": "active"}, "keep", "in a playlist played lately"),
     Rule({"plays_min": 1}, "keep", "played"),
