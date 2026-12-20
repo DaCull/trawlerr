@@ -65,6 +65,26 @@ class Acquire:
 
 
 @dataclass
+class Lifecycle:
+    """Reading what users think of tracks, and proposing loose tracks to remove."""
+
+    signals_every_s: int = 3600  # how often stars, ratings, plays and playlists are read
+    loose_library: str = "Loose tracks"  # the Navidrome library over the loose store
+    dislike_rating: int = 1  # rated this or lower by anyone: disliked
+    like_rating: int = 4  # rated this or higher (or starred) by anyone: liked, never proposed
+    unplayed_days: int = 60  # in the library this long, never played, in no playlist: proposed
+
+
+@dataclass
+class User:
+    """A Navidrome user whose stars, ratings and plays count. With none listed, the
+    user [navidrome].api_key belongs to is the only one."""
+
+    name: str = ""
+    navidrome_api_key: str = ""
+
+
+@dataclass
 class Config:
     server: Server = field(default_factory=Server)
     slskd: Slskd = field(default_factory=Slskd)
@@ -72,6 +92,8 @@ class Config:
     navidrome: Navidrome = field(default_factory=Navidrome)
     musicbrainz: MusicBrainz = field(default_factory=MusicBrainz)
     acquire: Acquire = field(default_factory=Acquire)
+    lifecycle: Lifecycle = field(default_factory=Lifecycle)
+    users: list = field(default_factory=list)  # [[users]]: User
 
 
 SECRETS_FROM_ENV = {
@@ -88,6 +110,11 @@ def load(path=None):
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     cfg = Config()
+    for i, u in enumerate(raw.pop("users", [])):
+        unknown = set(u) - {"name", "navidrome_api_key"}
+        if unknown or not u.get("name"):
+            raise ValueError(f"[[users]] entry {i + 1} in {path}: needs a name; unknown {sorted(unknown)}")
+        cfg.users.append(User(u["name"], u.get("navidrome_api_key", "")))
     for section, values in raw.items():
         target = getattr(cfg, section, None)
         if target is None:
@@ -111,6 +138,9 @@ def problems(cfg):
         out.append("slskd.api_key must be set")
     if not cfg.navidrome.api_key:
         out.append("navidrome.api_key must be set")
+    for u in cfg.users:
+        if not u.navidrome_api_key:
+            out.append(f"users {u.name!r}: navidrome_api_key must be set")
     if not cfg.musicbrainz.contact:
         out.append("musicbrainz.contact must be set (an email or URL for the User-Agent)")
     return out

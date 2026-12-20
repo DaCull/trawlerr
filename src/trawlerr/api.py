@@ -84,6 +84,23 @@ def make_handler(app):
                     limit = max(1, min(25, int(q.get("limit") or 10)))
                     recs = app.recordings(q["artist"], q["title"], limit, q.get("album"))
                     return self._send(200, {"recordings": recs})
+                if method == "GET" and path == "/api/v1/lifecycle/signals":
+                    return self._send(200, {"syncs": app.lifecycle.last_syncs(), "tracks": app.lifecycle.loose()})
+                if method == "POST" and path == "/api/v1/lifecycle/sync":
+                    return self._send(200, {"users": app.lifecycle.sync()})
+                if method == "GET" and path == "/api/v1/lifecycle/cleanup":
+                    return self._send(200, app.lifecycle.proposals())
+                if method == "POST" and path == "/api/v1/lifecycle/cleanup":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 100_000:
+                        return self._send(413, {"error": "request too large"})
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    ids = body.get("remove")
+                    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+                        raise ValueError('expected {"remove": ["<track id>", ...]} from the cleanup report')
+                    return self._send(200, app.lifecycle.remove(ids))
+                if method == "GET" and path == "/api/v1/lifecycle/removed":
+                    return self._send(200, {"removed": app.lifecycle.removed()})
                 if method == "GET" and path == "/api/v1/loose":
                     since = float((query.get("since") or ["0"])[0])
                     return self._send(200, {"tracks": app.jobs.fetched_since(since)})
