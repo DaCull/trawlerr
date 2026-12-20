@@ -131,6 +131,29 @@ class MusefsLibrary:
                 conn.close()
         return None
 
+    def loose_tracks(self):
+        """Every track in the loose store: [{path, title, artist, mbid}]."""
+        if not os.path.exists(self.loose_db):
+            return []
+        conn = self._ro(self.loose_db)
+        try:
+            rows = conn.execute(
+                "SELECT t.id, t.backing_path, g.key, g.value FROM tracks t LEFT JOIN tags g ON g.track_id = t.id "
+                f"AND g.key IN ('title', 'artist', {', '.join('?' * len(MBID_KEYS))}) ORDER BY t.id, g.ordinal",
+                MBID_KEYS,
+            ).fetchall()
+        except sqlite3.OperationalError:  # a store musefs hasn't initialised yet
+            return []
+        finally:
+            conn.close()
+        tracks = {}
+        for tid, path, key, value in rows:
+            t = tracks.setdefault(tid, {"path": path, "title": "", "artist": "", "mbid": ""})
+            field_ = "mbid" if key in MBID_KEYS else key
+            if field_ and value and not t.get(field_):
+                t[field_] = value
+        return list(tracks.values())
+
     def owned_at(self, path):
         """The loose-store track for a file trawlerr fetched, if it's still there."""
         if not path or not os.path.exists(self.loose_db):

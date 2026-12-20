@@ -41,3 +41,17 @@ review_window_s = 3600               # how long a review waits for an answer, un
 review_window_max_s = 604800         # the longest a request may ask for (7 days)
 queue_wait_s = 172800                # how long the last file may wait in its uploader's queue (48 h)
 queue_wait_max_s = 604800            # the longest a request may ask for (7 days)
+
+[lifecycle]
+signals_every_s = 3600               # how often stars, ratings, plays and playlists are read from Navidrome
+loose_library = "Loose tracks"       # the Navidrome library over the loose store
+dislike_rating = 1                   # rated this or lower by anyone: disliked
+like_rating = 4                      # rated this or higher, or starred, by anyone: never proposed
+unplayed_days = 60                   # this long in the library, never played, in no playlist: proposed
+
+# Users whose stars, ratings and plays count, each with a Navidrome API key from their
+# own account (Players & API keys). With none listed, the user [navidrome].api_key
+# belongs to is the only one.
+# [[users]]
+# name = "someone"
+# navidrome_api_key = ""

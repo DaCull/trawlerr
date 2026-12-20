@@ -1,4 +1,4 @@
-"""Command line: `trawlerr serve`, `trawlerr get`, `trawlerr check-config`."""
+"""Command line: `trawlerr serve`, `trawlerr get`, `trawlerr cleanup`, `trawlerr check-config`."""
 
 import argparse
 import json
@@ -35,6 +35,7 @@ def cmd_serve(cfg, _args):
     app = App(cfg)
     resumed = app.jobs.resume()
     app.jobs.start_sweeper()
+    app.lifecycle.start()
     if resumed:
         logging.getLogger("trawlerr").info("resumed %d unfinished tracks", resumed)
     httpd = serve(app, cfg.server.host, cfg.server.port)
@@ -48,6 +49,7 @@ def cmd_serve(cfg, _args):
     except KeyboardInterrupt:
         pass
     httpd.shutdown()
+    app.lifecycle.stop()
     app.jobs.shutdown()
 
 
@@ -174,9 +176,54 @@ def cmd_get(cfg, args):
             break
         time.sleep(3)
     if skipped & waiting:
-        print(f"left waiting for review (answer within the hour via the API): request {job['id']}")
+        print(f"left waiting for review (answer via the API before it expires): request {job['id']}")
     if args.json:
         print(json.dumps(status, indent=2))
+
+
+def cmd_cleanup(cfg, args):
+    from .util import http_json
+
+    base = args.url or f"http://127.0.0.1:{cfg.server.port}"
+    headers = {"X-Api-Key": args.api_key or cfg.server.api_key}
+    if args.sync:
+        users = http_json("POST", f"{base}/api/v1/lifecycle/sync", headers=headers)["users"]
+        for name, u in users.items():
+            if "error" in u:
+                print(f"{name}: reading Navidrome failed: {u['error']}")
+            else:
+                print(
+                    f"{name}: {u['songs']} songs, {u['with_signals']} played/rated/starred, {u['playlists']} playlists"
+                )
+    if args.remove:
+        out = http_json("POST", f"{base}/api/v1/lifecycle/cleanup", headers=headers, body={"remove": args.remove})
+        for t in out["removed"]:
+            print(f"removed {t['id']}  {t['artist']} - {t['title']}  ({'; '.join(t['reasons'])})")
+        for i, why in out["refused"].items():
+            print(f"not removed {i}: {why}")
+        if args.json:
+            print(json.dumps(out, indent=2))
+        return 1 if out["refused"] else 0
+    report = http_json("GET", f"{base}/api/v1/lifecycle/cleanup", headers=headers)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    if report.get("note"):
+        print(report["note"] + " (trawlerr cleanup --sync reads them now)")
+        return 0
+    read = time.strftime("%Y-%m-%d %H:%M", time.localtime(report["signals_read"]))
+    print(f"loose tracks nobody seems to want (signals read {read}); nothing is removed until you say:")
+    for t in report["proposed"]:
+        print(f"  {t['id']}  {t['artist']} - {t['title']}: {'; '.join(t['reasons'])}")
+    if not report["proposed"]:
+        print("  (none)")
+    if report["unjudged"]:
+        print(f"{len(report['unjudged'])} loose tracks couldn't be judged:")
+        for t in report["unjudged"][:20]:
+            print(f"  {t['artist']} - {t['title']}: {t['why']}")
+    if report["proposed"]:
+        print("remove some with: trawlerr cleanup --remove <id> [<id> ...]")
+    return 0
 
 
 def cmd_check_config(cfg, _args):
@@ -200,11 +247,18 @@ def main(argv=None):
     g.add_argument("--api-key", help="API key (default: from the config)")
     g.add_argument("--json", action="store_true", help="print the final status as JSON")
     g.add_argument("--review", action="store_true", help="choose the file yourself before it downloads")
+    c = sub.add_parser("cleanup", help="loose tracks nobody seems to want; removes only the ones you name")
+    c.add_argument("--sync", action="store_true", help="read stars, ratings, plays and playlists from Navidrome first")
+    c.add_argument("--remove", nargs="+", metavar="ID", help="remove these proposed tracks (IDs from the report)")
+    c.add_argument("--url", help="service URL (default: this machine, configured port)")
+    c.add_argument("--api-key", help="API key (default: from the config)")
+    c.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="report missing settings")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load(args.config)
-    return {"serve": cmd_serve, "get": cmd_get, "check-config": cmd_check_config}[args.cmd](cfg, args) or 0
+    commands = {"serve": cmd_serve, "get": cmd_get, "cleanup": cmd_cleanup, "check-config": cmd_check_config}
+    return commands[args.cmd](cfg, args) or 0
 
 
 if __name__ == "__main__":

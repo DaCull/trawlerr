@@ -402,6 +402,15 @@ class Jobs:
         )
         return [{"fetched_at": r["updated"], **self._item(r)} for r in rows]
 
+    def song_ids_by_path(self):
+        """{file path: Navidrome song ID} for tracks trawlerr fetched (newest wins)."""
+        out = {}
+        for r in self._query("SELECT result FROM items WHERE state = 'fetched' ORDER BY updated"):
+            res = json.loads(r["result"] or "{}")
+            if res.get("path") and res.get("navidrome_id"):
+                out[res["path"]] = res["navidrome_id"]
+        return out
+
     def shutdown(self):
         self._stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)

@@ -3,6 +3,7 @@
 from .acquire import Acquirer
 from .jobs import Jobs
 from .library import make_library
+from .lifecycle import Lifecycle
 from .musicbrainz import Cache, MusicBrainz
 from .navidrome import Navidrome
 from .remembered import Remembered
@@ -28,6 +29,14 @@ class App:
             queue_wait_s=cfg.acquire.queue_wait_s,
             queue_wait_max_s=cfg.acquire.queue_wait_max_s,
             remembered=self.remembered,
+            **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
+        )
+        self.lifecycle = Lifecycle(
+            cfg,
+            self.navidrome,
+            self.library,
+            self.jobs,
+            cfg.server.database,
             **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
         )
 

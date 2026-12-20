@@ -84,6 +84,34 @@ Answers, `POST /api/v1/requests/{id}/tracks/{n}` with `{"action": ...}`:
 
 A late or misplaced answer gets `409` with the reason; a bad one `400`.
 
+## Library lifecycle: signals and cleanup
+
+trawlerr reads what each user thinks of tracks from Navidrome, as that user (their
+own API key): every song with their play count, last play, rating and star, per
+library, and the songs in their playlists. Stars and ratings of 4 or 5 are likes;
+a rating of 1 is a dislike. This runs when the service starts and then hourly
+(`[lifecycle] signals_every_s`). With no `[[users]]` listed, the user
+`[navidrome].api_key` belongs to is the only one.
+
+The cleanup report proposes loose tracks nobody seems to want:
+
+- rated `dislike_rating` (1) or lower by someone, or
+- in the library for `unplayed_days` (60) or more, never played by anyone, and in
+  nobody's playlist.
+
+A track anyone likes is never proposed. Only loose tracks (trawlerr's own
+downloads) are ever considered, never the main library. Loose tracks that can't be
+matched to a Navidrome song (not scanned yet, or two copies with the same tags)
+are listed as unjudged rather than guessed at. Nothing is removed until you name
+tracks by their ID from the report; removing takes the track out of the loose
+store, deletes the file and rescans Navidrome, and is logged.
+
+```sh
+trawlerr cleanup             # the report
+trawlerr cleanup --sync      # read Navidrome first
+trawlerr cleanup --remove 1a2b3c4d5e 6f7a8b9c0d
+```
+
 ## API (v1)
 
 Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`).
@@ -97,6 +125,11 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |
 | `GET /api/v1/library/check?artist=&title=&album=&length=&isrc=&mbid=` | Which recording is it (`recording`, with `identified_by`: mbid, isrc or name) and is it already playable (`in_library`, `navidrome_id`)? Downloads nothing; for planning. |
 | `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
+| `GET /api/v1/lifecycle/signals` | Each user's last signals read (`syncs`), and every loose track with its Navidrome song, everyone's plays, ratings and stars, and the playlists it's in. |
+| `POST /api/v1/lifecycle/sync` | Read signals from Navidrome now. |
+| `GET /api/v1/lifecycle/cleanup` | The cleanup report: `proposed` (with `id` and `reasons`) and `unjudged`. |
+| `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those, if they're still proposed; returns `removed` and `refused`. |
+| `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 
 ## Command line
 
@@ -105,6 +138,7 @@ trawlerr serve                                   # run the service
 trawlerr get "Scott Joplin - Maple Leaf Rag"
 trawlerr get --file wanted.txt                   # one "Artist - Title" per line
 trawlerr get --review "The Example Band - Night Drive"   # choose the file yourself, then keep or reject it
+trawlerr cleanup                                 # loose tracks nobody seems to want
 trawlerr check-config
 ```
 

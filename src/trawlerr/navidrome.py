@@ -1,4 +1,5 @@
-"""Navidrome (Subsonic API): trigger a scan, find a song's ID."""
+"""Navidrome (Subsonic API): trigger a scan, find a song's ID, and read one user's
+songs (with their plays, rating and star), libraries and playlists."""
 
 import time
 
@@ -10,6 +11,12 @@ class Navidrome:
         self.base = cfg.url.rstrip("/") + "/rest"
         self.key = cfg.api_key
         self.scan_wait_s = cfg.scan_wait_s
+
+    def as_user(self, api_key):
+        """The same server, as the user this API key belongs to."""
+        other = Navidrome.__new__(Navidrome)
+        other.base, other.key, other.scan_wait_s = self.base, api_key, self.scan_wait_s
+        return other
 
     def _call(self, method, **params):
         url = with_query(f"{self.base}/{method}", apiKey=self.key, v="1.16.1", c="trawlerr", f="json", **params)
@@ -49,3 +56,40 @@ class Navidrome:
             if want_names & names:
                 return s["id"]
         return None
+
+    # -- one user's view ----------------------------------------------------------
+    def username(self):
+        return self._call("tokenInfo").get("tokenInfo", {}).get("username", "")
+
+    def libraries(self):
+        """[{id, name}] of the libraries this user can see."""
+        folders = self._call("getMusicFolders").get("musicFolders", {}).get("musicFolder", []) or []
+        return [{"id": f["id"], "name": f.get("name", "")} for f in folders]
+
+    def songs(self, library_id, page=500):
+        """Every song in one library, with this user's playCount, played, userRating
+        and starred (an empty search returns everything, as sync clients use it)."""
+        offset = 0
+        while True:
+            data = self._call(
+                "search3",
+                query='""',
+                songCount=page,
+                songOffset=offset,
+                artistCount=0,
+                albumCount=0,
+                musicFolderId=library_id,
+            )
+            batch = data.get("searchResult3", {}).get("song", []) or []
+            yield from batch
+            if len(batch) < page:
+                return
+            offset += page
+
+    def playlists(self):
+        """[{id, name, songs: [song id]}] of the playlists this user can see."""
+        out = []
+        for p in self._call("getPlaylists").get("playlists", {}).get("playlist", []) or []:
+            entries = self._call("getPlaylist", id=p["id"]).get("playlist", {}).get("entry", []) or []
+            out.append({"id": p["id"], "name": p.get("name", ""), "songs": [e["id"] for e in entries]})
+        return out
