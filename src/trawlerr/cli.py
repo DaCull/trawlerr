@@ -255,11 +255,17 @@ def cmd_cleanup(cfg, args):
         print("blocked (per user; not enforced on requests yet):")
         for t in report["blocked"]:
             print(f"  {t['artist']} - {t['title']}: for {', '.join(t['decision']['blocked_for'])}")
+    extra = [t for t in report.get("duplicates", []) if t["duplicate"] != "kept"]
+    if extra:
+        print("duplicate copies (the oldest file of each stays):")
+        for t in extra:
+            mark = f"{t['id']}  " if t["duplicate"] == "removable" else "  (check by hand) "
+            print(f"  {mark}{t['artist']} - {t['title']}: {t['why']}")
     if report["unjudged"]:
         print(f"{len(report['unjudged'])} tracks couldn't be judged:")
         for t in report["unjudged"][:20]:
             print(f"  {t['artist']} - {t['title']}: {t['why']}")
-    if report["purge"]:
+    if report["purge"] or any(t["duplicate"] == "removable" for t in extra):
         print("remove some with: trawlerr cleanup --remove <id> [<id> ...]")
     return 0
 

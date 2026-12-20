@@ -16,6 +16,7 @@ ID, else title and artist; same-tagged copies aren't guessed."""
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -288,12 +289,14 @@ class Lifecycle:
                 pool = by_mbid.get(t["mbid"].lower(), []) if t["mbid"] else []
                 pool = pool or by_name.get((norm(t["title"]), norm(t["artist"])), [])
                 free = [s for s in pool if s["song_id"] not in taken]
-                # two copies with the same tags can't be told apart: don't guess
-                if len(free) == 1 and len(pool) == 1:
+                # the only song left (its twins claimed by their fetch-time IDs) is this
+                # one's; two copies with the same tags and no such ID can't be told apart
+                if len(free) == 1:
                     t["song"] = free[0]
                     taken.add(free[0]["song_id"])
-                elif len(pool) > 1:
+                elif len(free) > 1:
                     t["ambiguous"] = True
+                    t["candidates"] = sorted(s["song_id"] for s in free)
             song = t["song"]
             out.append(
                 {
@@ -307,6 +310,7 @@ class Lifecycle:
                     "added": song["created"] if song else None,
                     "matched": bool(song),
                     "ambiguous": t.get("ambiguous", False),
+                    "candidates": t.get("candidates", []),
                 }
             )
         return out
@@ -335,7 +339,15 @@ class Lifecycle:
                 member.setdefault((user, s), []).append(key)
         policies = {u: self.policy(u) for u in good}
 
-        report = {"purge": [], "upgrade": [], "blocked": [], "unjudged": [], "kept": 0, "undecided": 0}
+        report = {
+            "purge": [],
+            "upgrade": [],
+            "blocked": [],
+            "duplicates": [],
+            "unjudged": [],
+            "kept": 0,
+            "undecided": 0,
+        }
         report["signals_read"] = max(r["at"] for r in syncs if not r.get("error"))
         if failed:
             report["waiting_for"] = failed  # their signals failed: nothing is purged meanwhile
@@ -348,10 +360,13 @@ class Lifecycle:
         if unclear:  # "music" and "MUSIC" both exist: spell it exactly
             report["ambiguous_libraries"] = unclear
         blocks, cleared = [], set()  # only the song that caused a block lifts it
+        twins = {}  # same-tagged copies, grouped by the songs they could be
         for t in self.judged():
+            if t["ambiguous"]:
+                twins.setdefault(tuple(t["candidates"]), []).append(t)
+                continue
             if not t["matched"]:
-                why = "two copies with the same tags" if t["ambiguous"] else "not in Navidrome (yet)"
-                report["unjudged"].append({**t, "why": why})
+                report["unjudged"].append({**t, "why": "not in Navidrome (yet)"})
                 continue
             sid = t["navidrome_id"]
             verdicts = {}
@@ -392,7 +407,38 @@ class Lifecycle:
             cleared |= {(u, sid) for u in verdicts if u not in decision["blocked_for"]}
         self._block(blocks, now)
         self._unblock(cleared)
+        for songs, copies in twins.items():
+            report["duplicates"] += self._duplicates(songs, copies, signals, member)
         return report
+
+    @staticmethod
+    def _duplicates(songs, copies, signals, member):
+        """Copies of one song with the same tags. Which file is which Navidrome song
+        can't be told, so extra copies are proposed only when none of the songs has
+        any plays, rating, star or playlist entry: then it doesn't matter which goes.
+        The oldest file stays."""
+        used = any(signals.get(s) for s in songs) or any(sid in songs for _, sid in member)
+
+        def age(t):
+            try:
+                return os.path.getmtime(t["path"])
+            except OSError:
+                return float("inf")
+
+        keep, *extra = sorted(copies, key=lambda t: (age(t), t["path"]))
+        out = [{**keep, "duplicate": "kept", "keep": keep["path"]}]
+        for t in extra:
+            out.append(
+                {
+                    **t,
+                    "duplicate": "check by hand" if used else "removable",
+                    "keep": keep["path"],
+                    "why": "played, rated or in a playlist: which file is which can't be told"
+                    if used
+                    else f"same tags as {os.path.basename(keep['path'])}, which stays",
+                }
+            )
+        return out
 
     def _block(self, blocks, now):
         with self.lock, self.conn:
@@ -422,6 +468,7 @@ class Lifecycle:
         file deleted. Returns {"removed": [...], "refused": {id: why}}."""
         report = self.decide()
         current = {t["id"]: t for t in report.get("purge", [])}
+        current |= {t["id"]: {**t, "dup": True} for t in report.get("duplicates", []) if t["duplicate"] == "removable"}
         removed, refused = [], {}
         for i in ids:
             t = current.get(i)
@@ -436,7 +483,10 @@ class Lifecycle:
             except Exception as e:  # noqa: BLE001
                 refused[i] = str(e)
                 continue
-            reason = "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items())
+            if t.get("dup"):
+                reason = f"duplicate of {t['keep']}"
+            else:
+                reason = "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items())
             with self.lock, self.conn:
                 self.conn.execute(
                     "INSERT INTO removed VALUES (?, ?, ?, ?, ?)",
