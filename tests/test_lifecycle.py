@@ -396,3 +396,14 @@ def test_api_and_cli(tmp_path, world, capsys):
     finally:
         httpd.shutdown()
         app.jobs.shutdown()
+
+
+def test_library_names_match_whatever_their_capitals(world):
+    lc, nav, _, cfg = world
+    nav.libraries_[1] = ("Loose Tracks", nav.libraries_[1][1])  # as the real server spells it
+    lc.sync()
+    r = lc.decide()
+    assert titles(r["purge"]) == ["Night Drive", "Old Silence", "Renamed"]
+    assert r["purge"][0]["library"] == "Loose Tracks" and "missing_libraries" not in r
+    cfg.lifecycle.judge_libraries = ["Loose Tracks", "Muisc"]
+    assert lc.decide()["missing_libraries"] == ["Muisc"]
