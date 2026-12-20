@@ -34,6 +34,7 @@ def cmd_serve(cfg, _args):
         sys.exit("trawlerr: fix the config first:\n  " + "\n  ".join(missing))
     app = App(cfg)
     resumed = app.jobs.resume()
+    app.jobs.start_sweeper()
     if resumed:
         logging.getLogger("trawlerr").info("resumed %d unfinished tracks", resumed)
     httpd = serve(app, cfg.server.host, cfg.server.port)

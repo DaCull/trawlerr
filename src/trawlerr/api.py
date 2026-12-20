@@ -46,7 +46,12 @@ def make_handler(app):
                     if length > 1_000_000:
                         return self._send(413, {"error": "request too large"})
                     body = json.loads(self.rfile.read(length) or b"{}")
-                    job_id = app.jobs.submit(body.get("tracks") or [], body.get("client"), bool(body.get("review")))
+                    job_id = app.jobs.submit(
+                        body.get("tracks") or [],
+                        body.get("client"),
+                        bool(body.get("review")),
+                        {k: body[k] for k in ("review_window", "on_timeout") if k in body},
+                    )
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)
                 if method == "POST" and m:

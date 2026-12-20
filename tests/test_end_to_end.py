@@ -493,6 +493,7 @@ def review_service(tmp_path, musefs_bin, clock):
     httpd = serve(app, "127.0.0.1", 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    s_state["app"] = app
 
     def stop():
         httpd.shutdown()
@@ -768,11 +769,8 @@ def test_fetched_track_found_under_the_title_it_was_stored_as(tmp_path):
 
     class Lib:
         def register(self, path, tags):
-            # the file's tags agree, but the asked-for note is written into the title
-            # so the next check under the same name finds it
-            assert tags({"title": ["Night Drive"], "artist": ["Example Band"]}) == [
-                ("title", "Night Drive (Single Version)")
-            ]
+            # the file's tags agree, so they're kept (trawlerr remembers the request's words)
+            assert tags({"title": ["Night Drive"], "artist": ["Example Band"]}) == []
 
     asked = []
 
@@ -782,14 +780,14 @@ def test_fetched_track_found_under_the_title_it_was_stored_as(tmp_path):
 
         def find_song(self, title, artist, mbid=None):
             asked.append((title, artist))
-            return "nd-7" if title == "Night Drive (Single Version)" else None
+            return "nd-7" if title == "Night Drive" else None
 
     acq = Acquirer(Config(), None, S(), Lib(), Nav(), sleep=lambda s: None)
     rec = Recording(None, "Night Drive (Single Version)", "EXAMPLE BAND", length_s=227)
     cands = [Candidate("u", r"A\u\x.mp3", 9, "mp3", 227.0, True, 0, 1)]
     result = acq._fetch(rec, cands, lambda m: None, {})
     assert result.state == "fetched" and result.navidrome_id == "nd-7"
-    assert asked[0] == ("Night Drive (Single Version)", "Example Band")  # the file's own artist spelling
+    assert asked[0] == ("Night Drive", "Example Band")  # as stored: the file's own title and artist spelling
 
 
 def test_song_lookup_falls_back_to_the_plain_title_but_not_for_a_version():
@@ -805,3 +803,105 @@ def test_song_lookup_falls_back_to_the_plain_title_but_not_for_a_version():
     assert acq._song_id(Recording(None, "Night Drive (2011 Remaster)", "Example Band")) == "nd-plain"
     assert acq._song_id(Recording(None, "Night Drive (Live)", "Example Band")) is None
     assert acq._song_id(Recording(None, "Night Drive (Someone Remix)", "Example Band")) is None
+
+
+def test_review_window_and_timeouts(tmp_path, musefs_bin):
+    clock = [1_000_000.0]
+    base, _, s_state, stop = review_service(tmp_path, musefs_bin, clock)
+    app = s_state["app"]
+    track = {"artist": "Scott Joplin", "title": "Maple Leaf Rag"}
+    try:
+        # bad settings are refused
+        for bad in ({"review_window": 10}, {"review_window": 8 * 86400}, {"on_timeout": "maybe"}):
+            body = {"review": True, "tracks": [track], **bad}
+            assert call(base, "POST", "/api/v1/requests", body=body)[0] == 400
+        assert call(base, "POST", "/api/v1/requests", body={"tracks": [{**track, "review_window": "1h"}]})[0] == 400
+
+        # skipped: the track ends, with the reason
+        body = {"review": True, "tracks": [{**track, "review_window": 120, "on_timeout": "skip"}]}
+        _, job2 = call(base, "POST", "/api/v1/requests", body=body)
+        (t,) = wait_settled(base, job2["id"])["tracks"]
+        assert t["state"] == "awaiting_review"
+        clock[0] += 121
+        assert app.jobs.sweep() == 1
+        (t,) = call(base, "GET", f"/api/v1/requests/{job2['id']}")[1]["tracks"]
+        assert t["state"] == "cancelled" and t["reason"] == "no answer within 2 minutes; skipped"
+
+        # the default: expires, and says after how long
+        _, job3 = call(
+            base, "POST", "/api/v1/requests", body={"review": True, "review_window": 7200, "tracks": [track]}
+        )
+        wait_settled(base, job3["id"])
+        clock[0] += 7201
+        (t,) = call(base, "GET", f"/api/v1/requests/{job3['id']}")[1]["tracks"]
+        assert t["state"] == "expired" and t["reason"] == "the review wasn't answered within 2 hours"
+        assert app.jobs.sweep() == 1  # the sweeper records it
+        assert call(base, "GET", f"/api/v1/requests/{job3['id']}")[1]["tracks"][0]["state"] == "expired"
+        # a bot asking for a person's answer: two days, then trawlerr's pick is taken
+        body = {"review": True, "review_window": 2 * 86400, "on_timeout": "accept", "tracks": [track]}
+        _, job = call(base, "POST", "/api/v1/requests", body=body)
+        (t,) = wait_settled(base, job["id"])["tracks"]
+        assert t["review"]["expires_at"] == clock[0] + 2 * 86400 and t["review"]["on_timeout"] == "accept"
+        clock[0] += 3601
+        assert app.jobs.sweep() == 0  # the old one-hour limit doesn't apply
+        assert call(base, "GET", f"/api/v1/requests/{job['id']}")[1]["tracks"][0]["state"] == "awaiting_review"
+        clock[0] += 2 * 86400
+        # past the window, still waiting (not expired) until the sweeper acts
+        assert call(base, "GET", f"/api/v1/requests/{job['id']}")[1]["tracks"][0]["state"] == "awaiting_review"
+        assert app.jobs.sweep() == 1
+        (t,) = wait_settled(base, job["id"])["tracks"]
+        assert t["state"] == "fetched" and t["source"]["user"] == "good-user"  # searched again, stuck one skipped
+        path = os.path.join(str(tmp_path / "soulseek"), "Classic Rags", "08 - Maple Leaf Rag.flac")
+        assert app.remembered.lookup("scott joplin", "Maple Leaf Rag!") == [path]
+
+    finally:
+        stop()
+
+
+def test_owned_as_an_earlier_request_worded_it(tmp_path):
+    # the file's own tags say "Night Drive (Single Edit)"; the playlist asks for
+    # "Night Drive (Single Version)": found because that request fetched it
+    from trawlerr.acquire import Acquirer
+    from trawlerr.config import Config
+    from trawlerr.library import Owned
+    from trawlerr.remembered import Remembered
+
+    class Lib:
+        def find(self, artist, title, mbid=None):
+            return None
+
+        def owned_at(self, path):
+            return (
+                Owned("loose", path, "earlier request", "Night Drive (Single Edit)", "EXAMPLE BAND")
+                if path == "/dl/kept.mp3"
+                else None
+            )
+
+    acq = Acquirer(Config(), None, None, Lib(), None)
+    assert acq.find_owned("Example Band", "Night Drive (Single Version)") is None
+    acq.remembered = Remembered(str(tmp_path / "t.db"))
+    acq.remembered.remember("Example Band", "Night Drive (Single Version)", "/dl/kept.mp3", 1.0)
+    acq.remembered.remember("Example Band", "Night Drive (Single Version)", "/dl/deleted.mp3", 2.0)  # newer, gone
+    owned = acq.find_owned("example band", "Night Drive - Single Version")  # tidied the same way
+    assert owned.path == "/dl/kept.mp3" and owned.title == "Night Drive (Single Edit)"
+
+
+def test_earlier_downloads_are_remembered_on_upgrade(tmp_path):
+    from trawlerr.jobs import Jobs
+    from trawlerr.remembered import Remembered
+
+    db = str(tmp_path / "t.db")
+    old = Jobs(db, None)
+    old._exec("INSERT INTO jobs (id, created) VALUES ('j', 1)")
+    for pos, (title, state, path) in enumerate(
+        [("Night Drive (Single Version)", "fetched", "/dl/a.mp3"), ("Other", "not_found", None)]
+    ):
+        old._exec(
+            "INSERT INTO items (job_id, position, request, state, result, updated) VALUES ('j', ?, ?, ?, ?, ?)",
+            (pos, json.dumps({"artist": "Example Band", "title": title}), state, json.dumps({"path": path}), 5.0),
+        )
+    old.shutdown()
+    rem = Remembered(db)
+    Jobs(db, None, remembered=rem).shutdown()
+    assert rem.lookup("Example Band", "Night Drive (Single Version)") == ["/dl/a.mp3"]
+    assert rem.lookup("Example Band", "Other") == []
