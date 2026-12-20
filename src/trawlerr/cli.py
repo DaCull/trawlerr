@@ -220,6 +220,8 @@ def cmd_cleanup(cfg, args):
         return 0
     read = time.strftime("%Y-%m-%d %H:%M", time.localtime(report["signals_read"]))
     print(f"signals read {read}; {report['kept']} kept, {report['undecided']} with no verdict")
+    if report.get("missing_libraries"):
+        print(f"no Navidrome library called {', '.join(report['missing_libraries'])} (check [lifecycle] in the config)")
     if report.get("waiting_for"):
         print(f"reading signals failed for {', '.join(report['waiting_for'])}: nothing is proposed for purging")
     print("to purge (nothing is removed until you say):")

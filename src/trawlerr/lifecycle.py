@@ -65,6 +65,11 @@ def when(iso):
         return None
 
 
+def lib_key(name):
+    """Library names match however they're capitalised ("Loose Tracks" = "Loose tracks")."""
+    return " ".join((name or "").casefold().split())
+
+
 def track_id(key):
     """A short stable ID for a judged track (its file path, or song ID), for removing."""
     return hashlib.sha1(key.encode()).hexdigest()[:10]
@@ -113,7 +118,7 @@ class Lifecycle:
         """Read every user's signals now, then judge (keeping blocks current).
         Returns {user: summary or error}."""
         out = {}
-        wanted = set(self.cfg.lifecycle.read_libraries)
+        wanted = {lib_key(n) for n in self.cfg.lifecycle.read_libraries}
         for name, nav in self.users():
             started = self.now()
             try:
@@ -121,7 +126,7 @@ class Lifecycle:
                 songs, user_rows, seen = [], [], []
                 for lib in nav.libraries():
                     seen.append(lib["name"])
-                    if wanted and lib["name"] not in wanted:
+                    if wanted and lib_key(lib["name"]) not in wanted:
                         continue
                     for s in nav.songs(lib["id"]):
                         songs.append((s, lib["name"]))
@@ -224,10 +229,11 @@ class Lifecycle:
         lc = self.cfg.lifecycle
         songs, _, _ = self._snapshot()
         out = []
-        if lc.loose_library in lc.judge_libraries:
-            out += self._loose_tracks([s for s in songs if s["library"] == lc.loose_library])
+        loose, judged = lib_key(lc.loose_library), {lib_key(n) for n in lc.judge_libraries}
+        if loose in judged:
+            out += self._loose_tracks([s for s in songs if lib_key(s["library"]) == loose])
         for s in songs:
-            if s["library"] in lc.judge_libraries and s["library"] != lc.loose_library:
+            if lib_key(s["library"]) in judged and lib_key(s["library"]) != loose:
                 out.append(
                     {
                         "id": track_id(s["song_id"]),
@@ -245,6 +251,7 @@ class Lifecycle:
         return out
 
     def _loose_tracks(self, songs):
+        name = songs[0]["library"] if songs else self.cfg.lifecycle.loose_library  # as Navidrome spells it
         by_id = {s["song_id"]: s for s in songs}
         by_mbid, by_name = {}, {}
         for s in songs:
@@ -275,7 +282,7 @@ class Lifecycle:
                 {
                     "id": track_id(t["path"]),
                     "path": t["path"],
-                    "library": self.cfg.lifecycle.loose_library,
+                    "library": name,
                     "title": t["title"],
                     "artist": t["artist"],
                     "mbid": t["mbid"],
@@ -298,7 +305,8 @@ class Lifecycle:
         _, signals, playlists = self._snapshot()
         order = {u.name: i for i, u in enumerate(self.cfg.users)}  # reports list users as configured
         syncs.sort(key=lambda r: (order.get(r["user"], len(order)), r["user"]))
-        good = {r["user"]: set(r["libraries"]) for r in syncs if not r.get("error")}
+        good = {r["user"]: {lib_key(n) for n in r["libraries"]} for r in syncs if not r.get("error")}
+        seen = set().union(*good.values())
         failed = [r["user"] for r in syncs if r.get("error")]
         active_days = self.cfg.lifecycle.playlist_active_days
         active, member = {}, {}  # (user, playlist) -> bool; (user, song) -> [playlist keys]
@@ -314,6 +322,12 @@ class Lifecycle:
         report["signals_read"] = max(r["at"] for r in syncs if not r.get("error"))
         if failed:
             report["waiting_for"] = failed  # their signals failed: nothing is purged meanwhile
+        lc = self.cfg.lifecycle
+        missing = [n for n in [*lc.judge_libraries, *lc.read_libraries] if lib_key(n) not in seen]
+        if lib_key(lc.loose_library) not in seen:
+            missing.append(lc.loose_library)
+        if missing:  # a misspelt library name would otherwise just judge nothing
+            report["missing_libraries"] = sorted(set(missing))
         blocks, cleared = [], set()  # only the song that caused a block lifts it
         for t in self.judged():
             if not t["matched"]:
@@ -323,7 +337,7 @@ class Lifecycle:
             sid = t["navidrome_id"]
             verdicts = {}
             for user, libs in good.items():
-                if t["library"] not in libs:
+                if lib_key(t["library"]) not in libs:
                     continue  # can't see it: no say
                 sig = signals.get(sid, {}).get(user, {})
                 keys = member.get((user, sid), [])
