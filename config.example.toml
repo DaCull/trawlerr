@@ -102,6 +102,7 @@ metadata_profile = ""                # by name ("" = the root folder's default)
 # can hurt its ratio. Loosen these with care.
 [gate]
 hold = "all"                         # all / others (requests the admin's own signals didn't trigger) / none
+hold_flagged = true                  # a live or compilation pick always waits for the admin, whatever hold says
 admin = ""                           # the tracker account holder ("" = the first user)
 per_day = 5                          # most albums sent to Lidarr in 24 hours (0 = no cap)
 per_week = 25                        # most in 7 days (0 = no cap)

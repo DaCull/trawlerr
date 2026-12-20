@@ -141,12 +141,15 @@ another user keeps the file. A block is lifted only by the song that caused it
 
 ## The tracker gate: album upgrades
 
-Loose tracks the policy marks `upgrade` become album requests: the recording's
-studio album per MusicBrainz (else an EP, else the release it first appeared on;
-releases credited to the track's own artists first, so an unmarked Various Artists
-compilation isn't picked), one request per album however many tracks or users want
-it. The album's type is shown (`Album, Live`, `Album, Compilation`), since a live
-recording's album is a live album.
+Loose tracks the policy marks `upgrade` become album requests, one per album
+however many tracks or users want it. The album is one the exact recording is on
+(per MusicBrainz), preferring the artist's own releases (so an unmarked Various
+Artists compilation isn't picked), then studio albums and EPs, then any other
+release that isn't live or a compilation, then live albums; a compilation only when
+nothing else has that recording. A live or compilation pick is flagged (`LIVE`,
+`COMPILATION`) and offered with the artist's studio album the song first appears
+on, when MusicBrainz has one: approve `<id>/1` to take that instead. Flagged
+requests wait for the admin whatever `hold` says (`hold_flagged`, on by default).
 
 > **Private trackers.** Album requests go to Lidarr and so to your private trackers,
 > on the tracker account holder's account. Their rules forbid sharing an account,
@@ -171,6 +174,7 @@ to the album copy, in the same place.
 ```sh
 trawlerr albums                        # what's waiting at the gate, and the room left under the caps
 trawlerr albums --approve 1a2b3c4d     # (or --reject); --all includes finished ones
+trawlerr albums --approve 1a2b3c4d/1   # its alternative (the studio album) instead
 ```
 
 ```sh
@@ -201,7 +205,7 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging or are removable duplicates; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 | `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
-| `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "note"?}`. |
+| `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). |
 
 ## Command line
 

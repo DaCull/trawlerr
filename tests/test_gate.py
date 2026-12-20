@@ -243,6 +243,13 @@ def test_albums_command_and_api(tmp_path, capsys):
     lid._new("rg-1")
     app = App(cfg, mb=FakeMB(), slskd=object(), library=object(), navidrome=object(), lidarr=lid, now=lambda: NOW)
     app.gate.run([upgrade("/dl/1", "rec-1"), upgrade("/dl/2", "rec-2")])
+    live = {**album("rg-live", "Live Somewhere", "Example Band", "ar-1"), "type": "Album, Live", "flag": "live"}
+    ALBUMS["rec-live"] = {
+        **live,
+        "alternatives": [{**ALBUMS["rec-2"], "why": "the studio album the song first appears on"}],
+    }
+    app.gate.run([upgrade("/dl/5", "rec-live", title="Night Drive (Live)")])
+    ALBUMS.pop("rec-live")
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     common = ["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--api-key", cfg.server.api_key]
@@ -253,6 +260,8 @@ def test_albums_command_and_api(tmp_path, capsys):
         assert "album upgrades (admin: me; room for 5 more now):" in out
         assert f"  {one}  held      Example Band - First Album [Album] for me (Night Drive)" in out
         assert "approve with: trawlerr albums --approve" in out
+        assert "Example Band - Live Somewhere [Album, Live] LIVE for me (Night Drive (Live))" in out
+        assert "      or /1: Other Band - Second Album [Album], the studio album the song first appears on" in out
         assert cli.main(["albums", "--approve", one, "--reject", two, "nope", *common]) == 1
         out = capsys.readouterr().out
         assert f"approved {one}: Example Band - First Album (searching)" in out
@@ -266,12 +275,12 @@ def test_albums_command_and_api(tmp_path, capsys):
         app.jobs.shutdown()
 
 
-def test_album_for_prefers_the_artists_own_studio_album():
-    from trawlerr.musicbrainz import VARIOUS_ARTISTS, MusicBrainz
+def test_album_choice_flags_and_alternatives():
+    from trawlerr.musicbrainz import VARIOUS_ARTISTS, MusicBrainz, Recording
 
     names = {"ar-1": "Example Band", VARIOUS_ARTISTS: "Various Artists"}
 
-    def rel(rg, title, date, artist, primary="Album", secondary=()):
+    def rel(rg, title, date, artist="ar-1", primary="Album", secondary=()):
         return {
             "status": "Official",
             "date": date,
@@ -280,31 +289,95 @@ def test_album_for_prefers_the_artists_own_studio_album():
             "release-group": {"id": rg, "title": title, "primary-type": primary, "secondary-types": list(secondary)},
         }
 
+    def rec(title, *releases):
+        return {
+            "title": title,
+            "artist-credit": [{"name": "Example Band", "artist": {"id": "ar-1", "name": "Example Band"}}],
+            "releases": list(releases),
+        }
+
     recs = {
-        "r1": {
-            "artist-credit": [{"name": "Example Band", "artist": {"id": "ar-1", "name": "Example Band"}}],
-            "releases": [
-                rel("rg-va", "Golden Hits", "1975", VARIOUS_ARTISTS),  # unmarked compilation, earlier
-                rel("rg-single", "Night Drive", "1978", "ar-1", "Single"),
-                rel("rg-own", "First Album", "1979", "ar-1"),
-            ],
-        },
-        "r2": {
-            "artist-credit": [{"name": "Example Band", "artist": {"id": "ar-1", "name": "Example Band"}}],
-            "releases": [rel("rg-live", "Live Somewhere", "2024", "ar-1", "Album", ("Live",))],
-        },
+        # on an unmarked Various Artists compilation (earlier), a single and the album
+        "studio": rec(
+            "Night Drive",
+            rel("rg-va", "Golden Hits", "1975", VARIOUS_ARTISTS),
+            rel("rg-single", "Night Drive", "1978", primary="Single"),
+            rel("rg-own", "First Album", "1979"),
+        ),
+        # a live recording: only on a live album
+        "live": rec("Night Drive", rel("rg-live", "Live Somewhere", "2024", secondary=("Live",))),
+        # only on compilations, and a single beats them
+        "single": rec(
+            "Day Drive",
+            rel("rg-comp", "Best Of", "1990", secondary=("Compilation",)),
+            rel("rg-s2", "Day Drive", "1995", primary="Single"),
+        ),
+        # only on a compilation, and the song's studio recording isn't known
+        "comp": rec("Lost Song", rel("rg-comp2", "Rarities", "2001", secondary=("Compilation",))),
     }
     mb = MusicBrainz.__new__(MusicBrainz)
     mb._get = lambda path, params: recs[path.rsplit("/", 1)[1]]
-    assert mb.album_for("r1") == {
+    studio = {"Night Drive": "studio"}
+    mb.find = lambda artist, title: Recording(studio[title], title, artist) if title in studio else None
+
+    assert mb.album_for("studio") == {
         "releasegroup": "rg-own",
         "title": "First Album",
         "artist": "Example Band",
         "artist_mbid": "ar-1",
         "type": "Album",
+        "flag": "",
+        "alternatives": [],
     }
-    live = mb.album_for("r2")  # the only album with this recording: shown for what it is
-    assert live["releasegroup"] == "rg-live" and live["type"] == "Album, Live"
+    live = mb.album_for("live")  # the album the recording is on, flagged, with the studio one offered
+    assert (live["releasegroup"], live["type"], live["flag"]) == ("rg-live", "Album, Live", "live")
+    assert [(a["releasegroup"], a["why"]) for a in live["alternatives"]] == [
+        ("rg-own", "the studio album the song first appears on")
+    ]
+    assert mb.album_for("single")["releasegroup"] == "rg-s2"  # not a compilation while a single has it
+    comp = mb.album_for("comp")
+    assert (comp["releasegroup"], comp["flag"], comp["alternatives"]) == ("rg-comp2", "compilation", [])
+
+
+def test_flagged_picks_wait_and_an_alternative_can_be_approved(gate):
+    g, lid, cfg, _ = gate
+    cfg.gate.hold = "none"  # even so, a live pick waits for a person
+    alt = {**ALBUMS["rec-1"], "why": "the studio album the song first appears on"}
+    ALBUMS["rec-live"] = {**album("rg-live", "Live Somewhere", "Example Band", "ar-1"), "type": "Album, Live"}
+    ALBUMS["rec-live"].update(flag="live", alternatives=[alt])
+    try:
+        g.run([upgrade("/dl/5", "rec-live", title="Night Drive (Live)")])
+        r = g.get(request_id("rg-live"))
+        assert r["state"] == "held" and r["flag"] == "live" and r["options"][0]["releasegroup"] == "rg-1"
+        assert g.decide([f"{r['id']}/2"], "approve")["refused"] == {f"{r['id']}/2": "no alternative 2"}
+        lid._new("rg-1")
+        assert g.decide([f"{r['id']}/1"], "approve")["done"] == [r["id"]]
+        r = g.get(r["id"])
+        assert (r["releasegroup"], r["title"], r["state"], r["flag"]) == ("rg-1", "First Album", "searching", "")
+        assert r["options"][0]["releasegroup"] == "rg-live"  # the original pick, for the record
+        cfg.gate.hold_flagged = False
+        ALBUMS["rec-live2"] = {**ALBUMS["rec-live"], "releasegroup": "rg-live2"}
+        g.run([upgrade("/dl/6", "rec-live2")])
+        assert g.get(request_id("rg-live2"))["state"] != "held"  # with hold_flagged off, hold rules
+    finally:
+        ALBUMS.pop("rec-live", None)
+        ALBUMS.pop("rec-live2", None)
+
+
+def test_an_alternative_another_request_has_is_merged(gate):
+    g, _, _, _ = gate
+    alt = {**ALBUMS["rec-1"], "why": "the studio album the song first appears on"}
+    ALBUMS["rec-live"] = {**album("rg-live", "Live Somewhere", "Example Band", "ar-1"), "flag": "live"}
+    ALBUMS["rec-live"]["alternatives"] = [alt]
+    try:
+        g.run([upgrade("/dl/1", "rec-1"), upgrade("/dl/5", "rec-live", ("guest",), "Night Drive (Live)")])
+        live, studio = request_id("rg-live"), request_id("rg-1")
+        assert g.decide([f"{live}/1"], "approve")["done"] == [studio]
+        assert g.get(live)["state"] == "merged"
+        s = g.get(studio)
+        assert s["requested_by"] == ["guest", "me"] and {t["path"] for t in s["tracks"]} == {"/dl/1", "/dl/5"}
+    finally:
+        ALBUMS.pop("rec-live", None)
 
 
 def test_an_added_artist_is_refreshed_at_once(monkeypatch):
@@ -327,3 +400,30 @@ def test_an_added_artist_is_refreshed_at_once(monkeypatch):
     monkeypatch.setattr(mod, "http_json", fake)
     Lidarr(LidarrCfg(url="http://lidarr:8686", api_key="k")).add_artist("ar-2", "rg-2")
     assert calls[-1] == ("POST", "/command", {"name": "RefreshArtist", "artistId": 42})
+
+
+def test_older_requests_get_flags_and_alternatives(gate):
+    g, _, _, _ = gate
+    old = {
+        "id": request_id("rg-live"),
+        "releasegroup": "rg-live",
+        "title": "Live Somewhere",
+        "artist": "Example Band",
+        "artist_mbid": "ar-1",
+        "type": "Album",
+        "requested_by": ["me"],
+        "tracks": [{"path": "/dl/5", "mbid": "rec-live", "title": "Night Drive (Live)", "artist": "Example Band"}],
+        "state": "held",
+        "created": NOW,
+        "options": None,  # as 0.5.1 made it
+    }
+    g._save(old)
+    alt = {**ALBUMS["rec-1"], "why": "the studio album the song first appears on"}
+    ALBUMS["rec-live"] = {**album("rg-live", "Live Somewhere", "Example Band", "ar-1"), "type": "Album, Live"}
+    ALBUMS["rec-live"].update(flag="live", alternatives=[alt])
+    try:
+        g.run([upgrade("/dl/5", "rec-live", title="Night Drive (Live)")])
+        r = g.get(old["id"])
+        assert r["flag"] == "live" and r["options"][0]["releasegroup"] == "rg-1" and len(g.requests()) == 1
+    finally:
+        ALBUMS.pop("rec-live", None)

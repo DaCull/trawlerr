@@ -2,6 +2,7 @@
 
 import difflib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -11,6 +12,8 @@ from dataclasses import dataclass, field
 
 from . import __version__
 from .util import HttpError, RateLimiter, bare_title, http_json, norm, split_artists
+
+log = logging.getLogger("trawlerr")
 
 LOOKUP_INC = "artist-credits+releases+release-groups"
 VARIOUS_ARTISTS = "89ad4ac3-39f7-470e-963a-56509c546377"  # MusicBrainz's special artist
@@ -262,46 +265,88 @@ class MusicBrainz:
         return self._to_recording(rec) if rec else None
 
     def album_for(self, mbid):
-        """The album worth fetching for a recording: its earliest official studio album
-        (no compilations, live albums or soundtracks), else an EP, else the release
-        it first appeared on; releases credited to the recording's own artists come
-        before others (a Various Artists compilation MusicBrainz doesn't mark as one).
-        {"releasegroup", "title", "artist", "artist_mbid", "type"}, or None."""
+        """The album worth fetching for a recording: the one this exact recording is on,
+        preferring the artist's own releases, studio albums, then any other release
+        that isn't live or a compilation, then live albums, and compilations only when
+        nothing else has the recording. A live or compilation pick is flagged, with the
+        artist's studio album the song first appears on as an alternative, if there's
+        one. {"releasegroup", "title", "artist", "artist_mbid", "type", "flag",
+        "alternatives": [{... "why"}]}, or None."""
         rec = self._get(f"/ws/2/recording/{mbid}", {"inc": LOOKUP_INC})
+        best = self._album_of(rec)
+        if not best:
+            return None
+        best.pop("class")
+        best["alternatives"] = []
+        if best["flag"]:
+            studio = self._studio_album(rec, mbid)
+            if studio and studio["releasegroup"] != best["releasegroup"]:
+                best["alternatives"].append({**studio, "why": "the studio album the song first appears on"})
+        return best
+
+    def _studio_album(self, rec, mbid):
+        """The artist's studio recording of the same song, and its album."""
+        title = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", "", rec.get("title") or "").strip()  # "Song (live)" -> "Song"
+        artist = credit_phrase(rec.get("artist-credit"))
+        if not (title and artist):
+            return None
+        try:
+            found = self.find(artist, title)
+        except Exception as e:  # noqa: BLE001 - an alternative is a nicety
+            log.info("finding the studio recording of %s failed: %s", title, e)
+            return None
+        if not found or not found.mbid or found.mbid == mbid:
+            return None
+        album = self._album_of(self._get(f"/ws/2/recording/{found.mbid}", {"inc": LOOKUP_INC}))
+        if album and album.pop("class") == "studio":
+            album.pop("flag", None)
+            return album
+        return None
+
+    @staticmethod
+    def _album_of(rec):
         rels = [r for r in (rec or {}).get("releases") or [] if (r.get("release-group") or {}).get("id")]
         if not rels:
             return None
         own = {c["artist"]["id"] for c in rec.get("artist-credit") or [] if (c.get("artist") or {}).get("id")}
 
-        def credited(r):
-            ids = {c["artist"]["id"] for c in r.get("artist-credit") or [] if (c.get("artist") or {}).get("id")}
-            return VARIOUS_ARTISTS not in ids and bool(ids & own)
+        def ids(r):
+            return {c["artist"]["id"] for c in r.get("artist-credit") or [] if (c.get("artist") or {}).get("id")}
 
-        def kind(r, primary):
+        def kind(r):
             rg = r.get("release-group") or {}
-            return rg.get("primary-type") == primary and not rg.get("secondary-types")
+            secondary = rg.get("secondary-types") or []
+            if "Compilation" in secondary or VARIOUS_ARTISTS in ids(r):
+                return "compilation"
+            if "Live" in secondary:
+                return "live"
+            if rg.get("primary-type") in ("Album", "EP") and not secondary:
+                return "studio"
+            return "other"  # a single, a soundtrack, a remix album ...
 
+        order = {"studio": 0, "other": 1, "live": 2, "compilation": 3}
         official = [r for r in rels if r.get("status") in (None, "Official")] or rels
-        ours = [r for r in official if credited(r)]
-        best = None
-        for pool in (ours, official):
-            for primary in ("Album", "EP"):
-                pick = sorted((r for r in pool if kind(r, primary)), key=lambda r: r.get("date") or "9999")
-                if pick:
-                    best = pick[0]
-                    break
-            if best:
-                break
-        best = best or first_album(ours or rels)
+        best = min(
+            official,
+            key=lambda r: (
+                0 if ids(r) & own else 1,
+                order[kind(r)],
+                TYPE_RANK.get((r.get("release-group") or {}).get("primary-type"), 3),
+                r.get("date") or "9999",
+            ),
+        )
         credit = best.get("artist-credit") or rec.get("artist-credit") or []
         artist = next((c.get("artist") or {} for c in credit if c.get("artist")), {})
         rg = best["release-group"]
+        cls = kind(best)
         return {
             "releasegroup": rg["id"],
             "title": rg.get("title") or best.get("title", ""),
             "artist": credit_phrase(credit) or artist.get("name", ""),
             "artist_mbid": artist.get("id", ""),
             "type": ", ".join([rg.get("primary-type") or "?", *(rg.get("secondary-types") or [])]),
+            "flag": cls if cls in ("live", "compilation") else "",
+            "class": cls,
         }
 
     def find(self, artist, title, length_s=None, album=None):
