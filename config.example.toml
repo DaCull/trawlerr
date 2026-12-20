@@ -106,6 +106,7 @@ admin = ""                           # the tracker account holder ("" = the firs
 per_day = 5                          # most albums sent to Lidarr in 24 hours (0 = no cap)
 per_week = 25                        # most in 7 days (0 = no cap)
 search_timeout_days = 14             # give up on an album nothing was found for
+poll_minutes = 5                     # how often sent requests are followed in Lidarr (and approved ones sent)
 loose_after_upgrade = "propose"      # the loose copy once the album is in: propose / remove / keep
 
 # Users whose signals count, each with a Navidrome API key from their own account

@@ -36,6 +36,7 @@ def cmd_serve(cfg, _args):
     resumed = app.jobs.resume()
     app.jobs.start_sweeper()
     app.lifecycle.start()
+    app.gate.start()
     if resumed:
         logging.getLogger("trawlerr").info("resumed %d unfinished tracks", resumed)
     httpd = serve(app, cfg.server.host, cfg.server.port)
@@ -50,6 +51,7 @@ def cmd_serve(cfg, _args):
         pass
     httpd.shutdown()
     app.lifecycle.stop()
+    app.gate.stop()
     app.jobs.shutdown()
 
 
