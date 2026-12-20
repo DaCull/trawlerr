@@ -131,6 +131,29 @@ class MusefsLibrary:
                 conn.close()
         return None
 
+    def owned_at(self, path):
+        """The loose-store track for a file trawlerr fetched, if it's still there."""
+        if not path or not os.path.exists(self.loose_db):
+            return None
+        conn = self._ro(self.loose_db)
+        try:
+            row = conn.execute(
+                "SELECT id, backing_path FROM tracks WHERE backing_path IN (?, ?)", (path, os.path.realpath(path))
+            ).fetchone()
+            if not row:
+                return None
+            tags = {}
+            for k, v in conn.execute(
+                "SELECT key, value FROM tags WHERE track_id = ? AND key IN ('title', 'artist') ORDER BY ordinal",
+                (row[0],),
+            ):
+                tags.setdefault(k, v)
+            return Owned(self.loose_db, row[1], "earlier request", tags.get("title", ""), tags.get("artist", ""))
+        except sqlite3.OperationalError:  # a store musefs hasn't initialised yet
+            return None
+        finally:
+            conn.close()
+
     # -- registering a fetched file ----------------------------------------
     def register(self, path, tags):
         """Add `path` to the loose store and give it these tags (store only).

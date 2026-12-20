@@ -1,7 +1,9 @@
 """Jobs: requested tracks, worked through by a small thread pool, kept in SQLite.
 
 Unfinished tracks are picked up again after a restart. A track asked for with
-review stops at awaiting_review until the requester decides (or an hour passes)."""
+review stops at awaiting_review until the requester decides, or until its review
+window passes (an hour unless the request says otherwise): then, as the request
+asked, it expires, trawlerr's pick is accepted, or the track is skipped."""
 
 import json
 import logging
@@ -11,7 +13,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from .acquire import REVIEW_WINDOW_S
+from .acquire import ON_TIMEOUT, REVIEW_WINDOW_S, human_span
 
 log = logging.getLogger("trawlerr")
 
@@ -33,6 +35,7 @@ WAITING = "awaiting_review"
 MAX_TRACKS_PER_JOB = 500
 ACTIONS = ("accept", "pick", "another", "retry", "cancel", "reject")
 REQUEST_KEYS = ("artist", "title", "album", "mbid", "isrc", "length")
+SWEEP_S = 60  # how often unanswered reviews past their window are acted on
 
 
 class Conflict(Exception):
@@ -40,7 +43,17 @@ class Conflict(Exception):
 
 
 class Jobs:
-    def __init__(self, db_path, acquirer, workers=3, now=time.time):
+    def __init__(
+        self,
+        db_path,
+        acquirer,
+        workers=3,
+        now=time.time,
+        *,
+        review_window_s=REVIEW_WINDOW_S,
+        review_window_max_s=7 * 86400,
+        remembered=None,
+    ):
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -52,7 +65,19 @@ class Jobs:
                 self.conn.commit()
         self.acquirer = acquirer
         self.now = now
+        self.review_window_s, self.review_window_max_s = review_window_s, review_window_max_s
+        self.remembered = remembered
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
+        self._stop = threading.Event()
+        if remembered is not None:
+            self._backfill_remembered()
+
+    def _backfill_remembered(self):
+        """Tracks fetched before trawlerr remembered request wordings (0.3.5)."""
+        for r in self._query("SELECT request, result, updated FROM items WHERE state = 'fetched' ORDER BY updated"):
+            req, res = json.loads(r["request"]), json.loads(r["result"] or "{}")
+            if req.get("artist") and req.get("title") and res.get("path"):
+                self.remembered.remember(req["artist"], req["title"], res["path"], r["updated"])
 
     def _exec(self, sql, args=()):
         with self.lock:
@@ -65,21 +90,46 @@ class Jobs:
             return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
     # -- writing -------------------------------------------------------------
-    def submit(self, tracks, client=None, review=False):
+    def _review_settings(self, src, base):
+        """review_window (seconds) and on_timeout from a request or one of its tracks."""
+        out = dict(base)
+        if src.get("review_window") is not None:
+            w = src["review_window"]
+            if not isinstance(w, int) or isinstance(w, bool) or w < 60:
+                raise ValueError("review_window must be a whole number of seconds, at least 60")
+            if w > self.review_window_max_s:
+                raise ValueError(
+                    f"review_window can be at most {self.review_window_max_s} ({human_span(self.review_window_max_s)})"
+                )
+            out["review_window"] = w
+        if src.get("on_timeout") is not None:
+            if src["on_timeout"] not in ON_TIMEOUT:
+                raise ValueError(f"on_timeout must be one of {', '.join(ON_TIMEOUT)}")
+            out["on_timeout"] = src["on_timeout"]
+        return out
+
+    def _window(self, ctx):
+        return ctx.get("review_window") or self.review_window_s
+
+    def submit(self, tracks, client=None, review=False, settings=None):
+        """settings: the request's own review_window and on_timeout, if any."""
         if not tracks:
             raise ValueError("no tracks given")
         if len(tracks) > MAX_TRACKS_PER_JOB:
             raise ValueError(f"at most {MAX_TRACKS_PER_JOB} tracks per job")
+        base = self._review_settings(settings or {}, {})
+        per_track = []
         for t in tracks:
             if not (t.get("mbid") or t.get("isrc") or (t.get("artist") and t.get("title"))):
                 raise ValueError("each track needs an mbid, an isrc, or an artist and a title")
+            per_track.append(self._review_settings(t, base))
         job_id = uuid.uuid4().hex[:12]
         now = self.now()
         self._exec("INSERT INTO jobs (id, created, client) VALUES (?, ?, ?)", (job_id, now, client))
         ids = []
         for pos, t in enumerate(tracks):
             req = {k: t.get(k) for k in REQUEST_KEYS if t.get(k) is not None}
-            ctx = {"review": bool(t.get("review", review))}
+            ctx = {"review": bool(t.get("review", review)), **per_track[pos]}
             cur = self._exec(
                 "INSERT INTO items (job_id, position, request, state, updated, ctx) VALUES (?, ?, ?, 'queued', ?, ?)",
                 (job_id, pos, json.dumps(req), now, json.dumps(ctx)),
@@ -111,6 +161,8 @@ class Jobs:
             proposal = payload.pop("proposal", None)
             if state == WAITING:
                 ctx["proposal"] = proposal
+            if state == "fetched" and self.remembered is not None and req.get("artist") and req.get("title"):
+                self.remembered.remember(req["artist"], req["title"], payload.get("path"), self.now())
         except Exception as e:
             log.exception("track %s failed", item_id)
             state, payload = "failed", {"state": "failed", "reason": f"{type(e).__name__}: {e}"}
@@ -135,7 +187,9 @@ class Jobs:
         if action in ("accept", "pick", "another", "cancel"):
             if state == "expired":
                 self._set_expired(row)
-                raise Conflict("the review expired after an hour; start over with retry or a new request")
+                raise Conflict(
+                    f"the review expired after {human_span(self._window(ctx))}; start over with retry or a new request"
+                )
             if state != WAITING:
                 raise Conflict(f"the track is {state}, not awaiting_review")
             if action == "pick":
@@ -191,18 +245,58 @@ class Jobs:
     def _set_expired(self, row):
         ctx = json.loads(row["ctx"] or "{}")
         ctx.pop("proposal", None)
-        res = {"state": "expired", "reason": "the review wasn't answered within an hour"}
+        res = {"state": "expired", "reason": f"the review wasn't answered within {human_span(self._window(ctx))}"}
         try:
             self._update(row, WAITING, "expired", ctx, result=res)
         except Conflict:
             pass
 
+    def sweep(self):
+        """Act on unanswered reviews past their window, as each request asked:
+        expire, accept trawlerr's pick, or skip the track. Returns how many."""
+        acted = 0
+        for row in self._query("SELECT * FROM items WHERE state = ?", (WAITING,)):
+            ctx = json.loads(row["ctx"] or "{}")
+            proposal = ctx.get("proposal") or {}
+            window = self._window(ctx)
+            if self.now() - proposal.get("searched_at", 0) <= window:
+                continue
+            how = ctx.get("on_timeout", "expire")
+            try:
+                if how == "accept":
+                    ctx["decision"] = {"action": "accept", "timeout": True}
+                    self._update(row, WAITING, "queued", ctx, progress=f"no answer in {human_span(window)}: accepting")
+                    self.pool.submit(self._work, row["id"])
+                elif how == "skip":
+                    ctx.pop("proposal", None)
+                    why = f"no answer within {human_span(window)}; skipped"
+                    self._update(row, WAITING, "cancelled", ctx, result={"state": "cancelled", "reason": why})
+                else:
+                    self._set_expired(row)
+                acted += 1
+            except Conflict:
+                pass  # answered meanwhile
+        return acted
+
+    def start_sweeper(self, every=SWEEP_S):
+        def loop():
+            while not self._stop.wait(every):
+                try:
+                    self.sweep()
+                except Exception:
+                    log.exception("review sweep failed")
+
+        threading.Thread(target=loop, name="review-sweep", daemon=True).start()
+
     # -- reading -------------------------------------------------------------
     def _state(self, r):
-        """awaiting_review past its hour reads as expired (a final state)."""
+        """awaiting_review past its window reads as expired (a final state) when the
+        request said so; accept and skip are carried out by the sweeper."""
         if r["state"] == WAITING:
-            proposal = json.loads(r["ctx"] or "{}").get("proposal") or {}
-            if self.now() - proposal.get("searched_at", 0) > REVIEW_WINDOW_S:
+            ctx = json.loads(r["ctx"] or "{}")
+            proposal = ctx.get("proposal") or {}
+            past = self.now() - proposal.get("searched_at", 0) > self._window(ctx)
+            if past and ctx.get("on_timeout", "expire") == "expire":
                 return "expired"
         return r["state"]
 
@@ -216,10 +310,11 @@ class Jobs:
             out.update(
                 {k: res.get(k) for k in ("reason", "navidrome_id", "recording", "source", "timings") if res.get(k)}
             )
+        ctx = json.loads(r["ctx"] or "{}")
         if state == "expired" and r["state"] == WAITING:
-            out["reason"] = "the review wasn't answered within an hour"
+            out["reason"] = f"the review wasn't answered within {human_span(self._window(ctx))}"
         if state == WAITING:
-            out["review"] = review_view(json.loads(r["ctx"])["proposal"])
+            out["review"] = review_view(ctx["proposal"], self._window(ctx), ctx.get("on_timeout", "expire"))
         return out
 
     def get(self, job_id):
@@ -248,10 +343,11 @@ class Jobs:
         return [{"fetched_at": r["updated"], **self._item(r)} for r in rows]
 
     def shutdown(self):
+        self._stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-def review_view(proposal):
+def review_view(proposal, window=REVIEW_WINDOW_S, on_timeout="expire"):
     """What the requester sees of a proposal."""
     rec = proposal["rec"]
     length = rec.get("length_s")
@@ -273,7 +369,8 @@ def review_view(proposal):
             }
         )
     return {
-        "expires_at": proposal["searched_at"] + REVIEW_WINDOW_S,
+        "expires_at": proposal["searched_at"] + window,
+        "on_timeout": on_timeout,
         "note": proposal.get("note") or "",
         "candidates": cands,
         "alternatives": proposal.get("alternatives") or [],

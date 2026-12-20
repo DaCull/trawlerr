@@ -54,6 +54,10 @@ class Acquire:
     start_timeout_s: int = 120
     duration_tolerance_s: float = 3.0
     max_candidates: int = 8
+    # how long a track waits for a review answer, unless the request says otherwise,
+    # and the longest any request may ask for
+    review_window_s: int = 3600
+    review_window_max_s: int = 7 * 86400
 
 
 @dataclass

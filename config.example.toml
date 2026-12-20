@@ -37,3 +37,5 @@ track_timeout_s = 1800               # give up on a track after this long
 start_timeout_s = 120                # move to the next candidate if a download hasn't started (or stalls)
 duration_tolerance_s = 3.0
 max_candidates = 8
+review_window_s = 3600               # how long a review waits for an answer, unless the request says
+review_window_max_s = 604800         # the longest a request may ask for (7 days)

@@ -145,3 +145,10 @@ def test_navidrome_find_song_tolerates_artist_spelling():
     assert nav.find_song("Night Drive", "Example Band & Guest Singer") == "nd-1"
     assert nav.find_song("Night Drive", "Example Band") == "nd-1"
     assert nav.find_song("Night Drive", "Other Band") is None
+
+
+def test_owned_at_reads_the_loose_track(tmp_path):
+    l = lib(tmp_path, [], [("/dl/x.mp3", {"title": "Night Drive (Single Edit)", "artist": "Example Band"})])
+    o = l.owned_at("/dl/x.mp3")
+    assert o.how == "earlier request" and o.title == "Night Drive (Single Edit)" and o.artist == "Example Band"
+    assert l.owned_at("/dl/gone.mp3") is None

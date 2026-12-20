@@ -16,7 +16,20 @@ from .util import HttpError, bare_title, norm
 log = logging.getLogger("trawlerr")
 
 QUEUED_STATES = ("Requested", "Queued", "Initializing")
-REVIEW_WINDOW_S = 3600  # an unanswered review expires; the requester starts over
+REVIEW_WINDOW_S = 3600  # default wait for a review answer (config: acquire.review_window_s)
+ON_TIMEOUT = ("expire", "accept", "skip")  # what an unanswered review turns into
+
+
+def human_span(seconds):
+    """3600 -> 'an hour', 172800 -> '2 days'."""
+    seconds = int(seconds)
+    for size, one, many in ((86400, "a day", "days"), (3600, "an hour", "hours"), (60, "a minute", "minutes")):
+        if seconds >= size and seconds % size == 0:
+            n = seconds // size
+            return one if n == 1 else f"{n} {many}"
+    return f"{seconds} seconds"
+
+
 STALE_S = 900  # an accepted list older than this is searched again before downloading
 
 
@@ -46,10 +59,10 @@ def unidentified_tags(rec, own):
     if same_title and set(artists) & set(matcher.name_list(rec.artist)):
         # but a version asked for ("Song (Live)") stays in the title, so the live copy
         # can't later pass for the studio one
-        # likewise any bracketed note asked for ("(Single Version)"): written into the
-        # title, so the next check by the same name finds it
-        asked = set(norm(rec.title).split()) - set(norm(title).split())
-        return [("title", rec.title)] if asked else []
+        # (other wording differences are fine: trawlerr remembers which request
+        # fetched the file, so the same words find it again)
+        asked = set(norm(rec.title).split()) & matcher.VARIANT_WORDS
+        return [("title", rec.title)] if asked - set(norm(title).split()) else []
     return rec.tags()
 
 
@@ -88,6 +101,7 @@ class Acquirer:
         self.cfg = cfg.acquire
         self.mb, self.slskd, self.library, self.navidrome = mb, slskd, library, navidrome
         self.clock, self.sleep, self.now = clock, sleep, now
+        self.remembered = None  # set by App: which file answered which request wording
         self._scan_lock = threading.Lock()
         self._keys_lock = threading.Lock()
         self._key_locks = {}
@@ -120,9 +134,11 @@ class Acquirer:
         decision, proposal = ctx.pop("decision", None), ctx.pop("proposal", None)
         if decision and not proposal:
             raise ValueError("nothing to decide on: no review for this track")
-        if decision and self.now() - proposal["searched_at"] > REVIEW_WINDOW_S:
+        window = ctx.get("review_window") or getattr(self.cfg, "review_window_s", REVIEW_WINDOW_S)
+        late = decision and not decision.get("timeout") and self.now() - proposal["searched_at"] > window
+        if late:
             # the requester starts over (a new request, or retry); trawlerr doesn't guess
-            result = Result("expired", "the review wasn't answered within an hour")
+            result = Result("expired", f"the review wasn't answered within {human_span(window)}")
         elif decision:
             result = self._decide(decision, proposal, artist, title, progress, timings, ctx)
         else:
@@ -142,7 +158,7 @@ class Acquirer:
         # must match in full, so "Song (Live)" still doesn't count as "Song".
         if artist and title and not req.get("mbid"):
             with self._timed(timings, "library"):
-                owned = self.library.find(artist, title)
+                owned = self.find_owned(artist, title)
             if owned:
                 rec = Recording(None, title, artist)
                 song = self._song_id(rec, owned.title, owned.artist)
@@ -482,6 +498,18 @@ class Acquirer:
                 os.rmdir(folder)  # only if that left it empty
         except OSError:
             pass
+
+    def find_owned(self, artist, title):
+        """Owned under these words: by name, or as the file an earlier request with
+        the same words fetched (its tags may word it differently)."""
+        owned = self.library.find(artist, title)
+        if owned or self.remembered is None or not hasattr(self.library, "owned_at"):
+            return owned
+        for path in self.remembered.lookup(artist, title):
+            owned = self.library.owned_at(path)
+            if owned:
+                return owned
+        return None
 
     def _song_id(self, rec, title=None, artist=None):
         # the stored title first: a file whose own tags were kept ("Song") isn't
