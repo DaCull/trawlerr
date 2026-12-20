@@ -41,6 +41,11 @@ class Remembered:
             )
             self.conn.commit()
 
+    def wordings(self, path):
+        """[(artist, title)] (normalised) of the requests that fetched this file."""
+        with self.lock:
+            return [tuple(r) for r in self.conn.execute("SELECT artist, title FROM fetched_as WHERE path = ?", (path,))]
+
     def lookup(self, artist, title):
         """Files fetched for these words, newest first (some may since be gone)."""
         a, t = key(artist, title)

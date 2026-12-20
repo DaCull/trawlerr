@@ -78,6 +78,32 @@ class Lifecycle:
 
 
 @dataclass
+class LidarrCfg:
+    """Lidarr, for album upgrades (leave url empty to only collect requests)."""
+
+    url: str = ""
+    api_key: str = ""
+    root_folder: str = ""  # a root folder path ("" = Lidarr's first)
+    quality_profile: str = ""  # by name ("" = the root folder's default)
+    metadata_profile: str = ""  # by name ("" = the root folder's default)
+
+
+@dataclass
+class Gate:
+    """The tracker gate: album upgrades held for the admin (see gate.py). Album
+    requests go to the private trackers on the admin's account: their rules forbid
+    sharing an account, and too many downloads can hurt the account's ratio, so be
+    careful loosening these."""
+
+    hold: str = "all"  # all / others (requests the admin's signals didn't trigger) / none
+    admin: str = ""  # the tracker account holder ("" = the first user)
+    per_day: int = 5  # most albums sent to Lidarr in 24 hours (0 = no cap)
+    per_week: int = 25  # most in 7 days (0 = no cap)
+    search_timeout_days: int = 14  # give up on an album nothing was found for
+    loose_after_upgrade: str = "propose"  # the loose copy once the album is in: propose / remove / keep
+
+
+@dataclass
 class User:
     """A Navidrome user whose stars, ratings and plays count. With none listed, the
     user [navidrome].api_key belongs to is the only one."""
@@ -96,6 +122,8 @@ class Config:
     musicbrainz: MusicBrainz = field(default_factory=MusicBrainz)
     acquire: Acquire = field(default_factory=Acquire)
     lifecycle: Lifecycle = field(default_factory=Lifecycle)
+    lidarr: LidarrCfg = field(default_factory=LidarrCfg)
+    gate: Gate = field(default_factory=Gate)
     users: list = field(default_factory=list)  # [[users]]: User
 
 
@@ -103,6 +131,7 @@ SECRETS_FROM_ENV = {
     ("server", "api_key"): "TRAWLERR_API_KEY",
     ("slskd", "api_key"): "TRAWLERR_SLSKD_API_KEY",
     ("navidrome", "api_key"): "TRAWLERR_NAVIDROME_API_KEY",
+    ("lidarr", "api_key"): "TRAWLERR_LIDARR_API_KEY",
 }
 
 
@@ -135,6 +164,14 @@ def load(path=None):
         if verdict not in DEFAULT_COMBINE or how not in COMBINE:
             raise ValueError(f"lifecycle.combine: {verdict} = {how!r}? (upgrade/keep/purge = any/all/never)")
     lc.combine = {**DEFAULT_COMBINE, **lc.combine}
+    g = cfg.gate
+    if g.hold not in ("all", "others", "none"):
+        raise ValueError(f"gate.hold = {g.hold!r}? (all / others / none)")
+    if g.loose_after_upgrade not in ("propose", "remove", "keep"):
+        raise ValueError(f"gate.loose_after_upgrade = {g.loose_after_upgrade!r}? (propose / remove / keep)")
+    for k in ("per_day", "per_week", "search_timeout_days"):
+        if not isinstance(getattr(g, k), int) or getattr(g, k) < 0:
+            raise ValueError(f"gate.{k} must be a whole number, 0 or more")
     for (section, key), env in SECRETS_FROM_ENV.items():
         if os.environ.get(env):
             setattr(getattr(cfg, section), key, os.environ[env])
@@ -153,6 +190,8 @@ def problems(cfg):
     for u in cfg.users:
         if not u.navidrome_api_key:
             out.append(f"users {u.name!r}: navidrome_api_key must be set")
+    if cfg.lidarr.url and not cfg.lidarr.api_key:
+        out.append("lidarr.api_key must be set (or leave lidarr.url empty)")
     if not cfg.musicbrainz.contact:
         out.append("musicbrainz.contact must be set (an email or URL for the User-Agent)")
     return out

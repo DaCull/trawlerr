@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_job ON items(job_id);
 CREATE INDEX IF NOT EXISTS items_state ON items(state, updated);
 """
-FINAL = ("in_library", "fetched", "not_found", "failed", "expired", "cancelled")
+FINAL = ("in_library", "fetched", "not_found", "failed", "expired", "cancelled", "blocked")
 WAITING = "awaiting_review"
 MAX_TRACKS_PER_JOB = 500
 ACTIONS = ("accept", "pick", "another", "retry", "cancel", "reject")
@@ -100,6 +100,10 @@ class Jobs:
     def _review_settings(self, src, base):
         """review_window (seconds) and on_timeout from a request or one of its tracks."""
         out = dict(base)
+        if src.get("user") is not None:  # whom it's fetched for: their blocks apply
+            if not isinstance(src["user"], str) or not src["user"].strip():
+                raise ValueError("user must be a name")
+            out["user"] = src["user"].strip()
         if src.get("review_window") is not None:
             w = src["review_window"]
             if not isinstance(w, int) or isinstance(w, bool) or w < 60:

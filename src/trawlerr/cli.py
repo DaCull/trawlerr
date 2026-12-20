@@ -248,9 +248,18 @@ def cmd_cleanup(cfg, args):
     if not report["purge"]:
         print("  (none)")
     if report["upgrade"]:
-        print("worth the whole album (not acted on yet):")
+        print("worth the whole album (see: trawlerr albums):")
         for t in report["upgrade"]:
-            print(f"  {t['artist']} - {t['title']}: {_verdicts(t)}")
+            album = t.get("album") or {}
+            if album.get("id"):
+                note = f"  -> {album['title']} [{album['state']}, {album['id']}]"
+            else:
+                note = f"  (no album: {album['why']})" if album.get("why") else ""
+            print(f"  {t['artist']} - {t['title']}: {_verdicts(t)}{note}")
+    if report.get("superseded"):
+        print("loose copies superseded by an album upgrade (playlists move to the album copy):")
+        for t in report["superseded"]:
+            print(f"  {t['id']}  {t['artist']} - {t['title']}: now on {t['album']}")
     if report["blocked"]:
         print("blocked (per user; not enforced on requests yet):")
         for t in report["blocked"]:
@@ -265,9 +274,41 @@ def cmd_cleanup(cfg, args):
         print(f"{len(report['unjudged'])} tracks couldn't be judged:")
         for t in report["unjudged"][:20]:
             print(f"  {t['artist']} - {t['title']}: {t['why']}")
-    if report["purge"] or any(t["duplicate"] == "removable" for t in extra):
+    if report["purge"] or report.get("superseded") or any(t["duplicate"] == "removable" for t in extra):
         print("remove some with: trawlerr cleanup --remove <id> [<id> ...]")
     return 0
+
+
+def cmd_albums(cfg, args):
+    from .util import HttpError, http_json
+
+    base, headers = _service(cfg, args)
+    code = 0
+    for action, done, ids in (("approve", "approved", args.approve or []), ("reject", "rejected", args.reject or [])):
+        for rid in ids:
+            try:
+                r = http_json("POST", f"{base}/api/v1/albums/{rid}", headers=headers, body={"action": action})
+                print(f"{done} {rid}: {r['artist']} - {r['title']} ({r['state']})")
+            except HttpError as e:
+                print(f"not {done} {rid}: {e.body}")
+                code = 1
+    out = http_json("GET", f"{base}/api/v1/albums", headers=headers)
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return code
+    room = "no cap" if out["room"] is None else f"room for {out['room']} more now"
+    print(f"album upgrades (admin: {out['admin'] or '?'}; {room}):")
+    shown = [r for r in out["albums"] if args.all or r["state"] in ("held", "approved", "adding", "searching")]
+    for r in shown:
+        who = ", ".join(r["requested_by"]) or "?"
+        tracks = "; ".join(t["title"] for t in r["tracks"])
+        line = f"  {r['id']}  {r['state']:<9} {r['artist']} - {r['title']} [{r['type'] or '?'}] for {who} ({tracks})"
+        print(line + (f": {r['note']}" if r.get("note") else ""))
+    if not shown:
+        print("  (none open; --all shows finished ones)")
+    if any(r["state"] == "held" for r in shown):
+        print("approve with: trawlerr albums --approve <id> [<id> ...]   (or --reject)")
+    return code
 
 
 def cmd_check_config(cfg, _args):
@@ -298,11 +339,24 @@ def main(argv=None):
     c.add_argument("--url", help="service URL (default: this machine, configured port)")
     c.add_argument("--api-key", help="API key (default: from the config)")
     c.add_argument("--json", action="store_true")
+    a = sub.add_parser("albums", help="album upgrades waiting at the tracker gate")
+    a.add_argument("--approve", nargs="+", metavar="ID", help="let these go to Lidarr (within the caps)")
+    a.add_argument("--reject", nargs="+", metavar="ID")
+    a.add_argument("--all", action="store_true", help="include finished and rejected ones")
+    a.add_argument("--url", help="service URL (default: this machine, configured port)")
+    a.add_argument("--api-key", help="API key (default: from the config)")
+    a.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="report missing settings")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load(args.config)
-    commands = {"serve": cmd_serve, "get": cmd_get, "cleanup": cmd_cleanup, "check-config": cmd_check_config}
+    commands = {
+        "serve": cmd_serve,
+        "get": cmd_get,
+        "cleanup": cmd_cleanup,
+        "albums": cmd_albums,
+        "check-config": cmd_check_config,
+    }
     return commands[args.cmd](cfg, args) or 0
 
 

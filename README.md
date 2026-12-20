@@ -129,10 +129,45 @@ removal; otherwise they're listed for you to sort out by hand.
 
 **Acting**: nothing is removed until you name tracks from the report by ID, and
 only tracks it currently proposes purging; removing takes the track out of the
-loose store, deletes the file, rescans Navidrome and is logged. Upgrades and blocks
-are reported, not acted on yet (album upgrades will go through the tracker gate;
-blocks will keep a user's requests from fetching a track again). A block is lifted
-only by the song that caused it (the user changes their rating).
+loose store, deletes the file, rescans Navidrome and is logged.
+
+**Blocks** are per user. A request or library check that names a `user` (reckonerr
+sends its user) skips tracks that user has blocked: matched by MusicBrainz ID, or
+by title and any one credited artist, as tagged or as the requests that fetched the
+file worded it. A blocked track comes back as `blocked` and is never fetched for
+them; `/library/check` says `blocked`, so their playlists leave it out even when
+another user keeps the file. A block is lifted only by the song that caused it
+(the user changes their rating), and outlives a removed file.
+
+## The tracker gate: album upgrades
+
+Loose tracks the policy marks `upgrade` become album requests: the recording's
+studio album per MusicBrainz (else an EP, else the release it first appeared on),
+one request per album however many tracks or users want it.
+
+> **Private trackers.** Album requests go to Lidarr and so to your private trackers,
+> on the tracker account holder's account. Their rules forbid sharing an account,
+> and a flood of downloads can hurt its ratio. That's why every request waits for
+> the admin by default; loosen `[gate] hold` and the caps with care.
+
+`[gate] hold`: `all` (every request waits for approval; the default), `others`
+(requests the admin's own signals didn't trigger wait) or `none`. Approved requests
+go to Lidarr within `per_day` (5) and `per_week` (25) albums. An artist Lidarr
+doesn't have is added unmonitored (no new albums, no search) with only that album
+monitored; the album is then searched for. A request is followed until the album
+is imported, or given up after `search_timeout_days` (14); an album Lidarr already
+has complete counts as `owned`. Without `[lidarr]` settings requests are only
+collected.
+
+Once the album is in Navidrome, the loose copy is superseded (`loose_after_upgrade`):
+`propose` (the default: listed in the cleanup report, removed by ID), `remove`
+(automatically) or `keep`. Removing it first re-points every user's own playlists
+to the album copy, in the same place.
+
+```sh
+trawlerr albums                        # what's waiting at the gate, and the room left under the caps
+trawlerr albums --approve 1a2b3c4d     # (or --reject); --all includes finished ones
+```
 
 ```sh
 trawlerr cleanup             # the report: to purge, worth the album, blocked, unjudged
@@ -148,11 +183,11 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/v1/health` | `{"status": "ok", "version": ...}` |
-| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "review_window"?: 3600, "on_timeout"?: "expire", "queue_wait"?: 172800, "tracks": [{"artist", "title", "mbid"?, "isrc"?, "album"?, "length"?, "review"?, "review_window"?, "on_timeout"?, "queue_wait"?}]}` (each track needs an `mbid`, an `isrc`, or an `artist` and `title`; an ISRC, as in streaming-service exports, finds the exact recording). Returns `202 {"id": ...}`. |
+| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "review_window"?: 3600, "on_timeout"?: "expire", "queue_wait"?: 172800, "user"?: "name", "tracks": [{"artist", "title", "mbid"?, "isrc"?, "album"?, "length"?, "review"?, "review_window"?, "on_timeout"?, "queue_wait"?}]}` (each track needs an `mbid`, an `isrc`, or an `artist` and `title`; an ISRC, as in streaming-service exports, finds the exact recording). Returns `202 {"id": ...}`. |
 | `GET /api/v1/requests/{id}` | Status: `done` (all finished), `settled` (nothing left for trawlerr to do), `needs_review` (track numbers), `progress`; per track `n`, `state` (`queued`, `working`, `awaiting_review`, `in_library`, `fetched`, `not_found`, `failed`, `expired`, `cancelled`), `reason`, `navidrome_id`, `recording` (with `identified` and `version`), `source`, `timings`, and `review` while awaiting review. |
 | `POST /api/v1/requests/{id}/tracks/{n}` | A decision for one track (see above). |
 | `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |
-| `GET /api/v1/library/check?artist=&title=&album=&length=&isrc=&mbid=` | Which recording is it (`recording`, with `identified_by`: mbid, isrc or name) and is it already playable (`in_library`, `navidrome_id`)? Downloads nothing; for planning. |
+| `GET /api/v1/library/check?artist=&title=&album=&length=&isrc=&mbid=&user=` | Which recording is it (`recording`, with `identified_by`: mbid, isrc or name), is it already playable (`in_library`, `navidrome_id`), and has `user` blocked it (`blocked`, `blocked_reason`)? Downloads nothing; for planning. |
 | `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
 | `GET /api/v1/lifecycle/signals` | Each user's last signals read (`syncs`, with the libraries they see), and every judged track with its Navidrome song. |
 | `POST /api/v1/lifecycle/sync` | Read signals from Navidrome now. |
@@ -161,6 +196,8 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/lifecycle/blocks?user=` | The block list (per user). |
 | `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging or are removable duplicates; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
+| `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
+| `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "note"?}`. |
 
 ## Command line
 
@@ -170,6 +207,7 @@ trawlerr get "Scott Joplin - Maple Leaf Rag"
 trawlerr get --file wanted.txt                   # one "Artist - Title" per line
 trawlerr get --review "The Example Band - Night Drive"   # choose the file yourself, then keep or reject it
 trawlerr cleanup                                 # what the lifecycle policy makes of tracks
+trawlerr albums                                  # album upgrades waiting at the tracker gate
 trawlerr check-config
 ```
 

@@ -1,0 +1,286 @@
+"""The tracker gate: album upgrades, held for the admin.
+
+Loose tracks the lifecycle policy marks `upgrade` become album requests: the album
+worth fetching for the recording (its studio album, per MusicBrainz), one request
+per album however many tracks or users want it. Whether a request waits for the
+admin is a setting ([gate] hold): "all" (the default: private trackers forbid
+sharing an account, so the account holder decides what's downloaded on it, and a
+runaway bot can't hurt their ratio), "others" (only requests the admin's own
+signals didn't trigger), or "none". Approved requests go to Lidarr within the caps
+(per_day, per_week), are followed until the album is imported (or nothing is found
+in search_timeout_days), and then the loose copy is superseded: proposed for
+removal (the default), removed, or kept ([gate] loose_after_upgrade). Removing it
+re-points every user's own playlists to the album copy first.
+
+States: held -> approved -> adding (artist being added) -> searching -> imported;
+or rejected, not_found, failed; "owned" when Lidarr already has the album."""
+
+import hashlib
+import json
+import logging
+import sqlite3
+import threading
+import time
+
+from .util import norm
+
+log = logging.getLogger("trawlerr")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS album_requests (
+    id TEXT PRIMARY KEY, releasegroup TEXT UNIQUE NOT NULL, title TEXT, artist TEXT, artist_mbid TEXT,
+    type TEXT, requested_by TEXT NOT NULL, tracks TEXT NOT NULL, state TEXT NOT NULL, note TEXT,
+    created REAL NOT NULL, decided REAL, decided_by TEXT, sent REAL, lidarr_album_id INTEGER,
+    imported REAL
+);
+"""
+DAY = 86400
+OPEN = ("held", "approved", "adding", "searching")
+ADD_WAIT_S = DAY  # an added artist's album should show up in Lidarr within this
+
+
+def request_id(releasegroup):
+    return hashlib.sha1(releasegroup.encode()).hexdigest()[:8]
+
+
+class Gate:
+    def __init__(self, cfg, mb, lidarr, db_path, now=time.time):
+        self.cfg, self.mb, self.lidarr, self.now = cfg, mb, lidarr, now
+        self.lifecycle = None  # set by App
+        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        with self.lock:
+            self.conn.executescript(SCHEMA)
+
+    # -- the queue ------------------------------------------------------------------------
+    def requests(self, states=None):
+        with self.lock:
+            rows = [dict(r) for r in self.conn.execute("SELECT * FROM album_requests ORDER BY created")]
+        for r in rows:
+            r["requested_by"], r["tracks"] = json.loads(r["requested_by"]), json.loads(r["tracks"])
+        return [r for r in rows if not states or r["state"] in states]
+
+    def get(self, rid):
+        return next((r for r in self.requests() if r["id"] == rid), None)
+
+    def _save(self, r):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    r["id"],
+                    r["releasegroup"],
+                    r["title"],
+                    r["artist"],
+                    r["artist_mbid"],
+                    r["type"],
+                    json.dumps(r["requested_by"]),
+                    json.dumps(r["tracks"]),
+                    r["state"],
+                    r.get("note"),
+                    r["created"],
+                    r.get("decided"),
+                    r.get("decided_by"),
+                    r.get("sent"),
+                    r.get("lidarr_album_id"),
+                    r.get("imported"),
+                ),
+            )
+
+    def admin(self):
+        """The tracker account holder: [gate] admin, else the first user."""
+        if self.cfg.gate.admin:
+            return self.cfg.gate.admin
+        if self.cfg.users:
+            return self.cfg.users[0].name
+        syncs = self.lifecycle.last_syncs() if self.lifecycle else []
+        return syncs[0]["user"] if syncs else ""
+
+    def _held(self, users):
+        hold = self.cfg.gate.hold
+        return hold == "all" or (hold == "others" and self.admin() not in users)
+
+    def consider(self, upgrades):
+        """Album requests for the loose tracks the policy says to upgrade. Returns the
+        tracks that can't be placed on an album (not identified on MusicBrainz)."""
+        unplaced = []
+        known = {r["releasegroup"]: r for r in self.requests()}
+        for t in upgrades:
+            if not t.get("path"):
+                continue  # only loose tracks are upgraded
+            users = sorted(u for u, v in t["verdicts"].items() if v["verdict"] == "upgrade")
+            album = None
+            if t.get("mbid"):
+                try:
+                    album = self.mb.album_for(t["mbid"])
+                except Exception as e:  # noqa: BLE001 - MusicBrainz busy: try again next round
+                    log.info("finding the album for %s failed: %s", t["title"], e)
+                    continue
+            if not album:
+                unplaced.append({**t, "why": "not identified on MusicBrainz, so its album isn't known"})
+                continue
+            track = {k: t.get(k) for k in ("path", "mbid", "title", "artist", "navidrome_id")}
+            r = known.get(album["releasegroup"])
+            if r:
+                changed = False
+                if track["path"] not in {x["path"] for x in r["tracks"]}:
+                    r["tracks"].append(track)
+                    changed = True
+                if set(users) - set(r["requested_by"]):
+                    r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
+                    if r["state"] == "held" and not self._held(r["requested_by"]):
+                        r.update(state="approved", decided=self.now(), decided_by="(policy)")
+                    changed = True
+                if changed:
+                    self._save(r)
+                continue
+            r = {
+                "id": request_id(album["releasegroup"]),
+                "releasegroup": album["releasegroup"],
+                "title": album["title"],
+                "artist": album["artist"],
+                "artist_mbid": album["artist_mbid"],
+                "type": album["type"],
+                "requested_by": users,
+                "tracks": [track],
+                "state": "held",
+                "created": self.now(),
+            }
+            if not self._held(users):
+                r.update(state="approved", decided=self.now(), decided_by="(policy)")
+            self._save(r)
+            known[r["releasegroup"]] = r
+            log.info("album request %s: %s - %s (%s)", r["id"], r["artist"], r["title"], r["state"])
+        return unplaced
+
+    def decide(self, ids, action, by="admin", note=None):
+        """approve or reject requests. Returns {"done": [...], "refused": {id: why}}."""
+        done, refused = [], {}
+        for rid in ids:
+            r = self.get(rid)
+            if not r:
+                refused[rid] = "no such album request"
+            elif action == "approve" and r["state"] in ("held", "rejected"):
+                r.update(state="approved", decided=self.now(), decided_by=by, note=note)
+                self._save(r)
+                done.append(rid)
+            elif action == "reject" and r["state"] in ("held", "approved"):
+                r.update(state="rejected", decided=self.now(), decided_by=by, note=note)
+                self._save(r)
+                done.append(rid)
+            else:
+                refused[rid] = f"it's {r['state']}"
+        if done and action == "approve":
+            self.dispatch()
+        return {"done": done, "refused": refused}
+
+    # -- caps and Lidarr ----------------------------------------------------------------
+    def room(self):
+        """How many more albums may go to Lidarr now (None: no cap)."""
+        g, now = self.cfg.gate, self.now()
+        sent = [r["sent"] for r in self.requests() if r.get("sent")]
+        left = []
+        if g.per_day:
+            left.append(g.per_day - sum(now - s < DAY for s in sent))
+        if g.per_week:
+            left.append(g.per_week - sum(now - s < 7 * DAY for s in sent))
+        return max(0, min(left)) if left else None
+
+    def dispatch(self):
+        """Send approved requests to Lidarr, oldest first, within the caps."""
+        if not self.lidarr:
+            return 0
+        sent = 0
+        for r in self.requests(("approved",)):
+            room = self.room()
+            if room is not None and room <= 0:
+                break
+            try:
+                self._send(r)
+                sent += 1
+            except Exception as e:  # noqa: BLE001
+                log.warning("sending album request %s to Lidarr failed: %s", r["id"], e)
+                r.update(note=f"Lidarr: {e}")
+                self._save(r)
+        return sent
+
+    def _send(self, r):
+        album = self.lidarr.album(r["releasegroup"])
+        if album and self.lidarr.complete(album):
+            r.update(state="owned", note="Lidarr already has every track", lidarr_album_id=album["id"])
+            self._save(r)
+            return
+        r["sent"] = self.now()
+        if album:
+            self.lidarr.monitor_and_search(album["id"])
+            r.update(state="searching", lidarr_album_id=album["id"], note=None)
+        elif self.lidarr.artist(r["artist_mbid"]):
+            added = self.lidarr.add_album(r["releasegroup"])
+            self.lidarr.monitor_and_search(added["id"])
+            r.update(state="searching", lidarr_album_id=added["id"], note=None)
+        else:
+            self.lidarr.add_artist(r["artist_mbid"], r["releasegroup"])
+            r.update(state="adding", note="artist added to Lidarr (unmonitored); the album is searched once listed")
+        self._save(r)
+
+    def poll(self):
+        """Follow requests in Lidarr: search once an added artist's album is listed,
+        note imports, give up on ones nothing was found for."""
+        if not self.lidarr:
+            return
+        now, timeout = self.now(), self.cfg.gate.search_timeout_days * DAY
+        for r in self.requests(("adding", "searching")):
+            try:
+                album = self.lidarr.album(r["releasegroup"])
+                if r["state"] == "adding":
+                    if album:
+                        self.lidarr.monitor_and_search(album["id"])
+                        r.update(state="searching", lidarr_album_id=album["id"], note=None)
+                    elif now - r["sent"] > ADD_WAIT_S:
+                        r.update(state="failed", note="Lidarr never listed the album (its metadata profile?)")
+                elif album and self.lidarr.complete(album):
+                    r.update(state="imported", imported=now, note=None)
+                elif now - r["sent"] > timeout:
+                    r.update(state="not_found", note=f"nothing found in {self.cfg.gate.search_timeout_days} days")
+                self._save(r)
+            except Exception as e:  # noqa: BLE001 - Lidarr briefly unreachable: look again later
+                log.info("checking album request %s in Lidarr failed: %s", r["id"], e)
+
+    def run(self, upgrades):
+        """One round, after the signals are read: new requests, sends, progress."""
+        unplaced = self.consider(upgrades)
+        self.dispatch()
+        self.poll()
+        return unplaced
+
+    # -- the loose copy after an upgrade ----------------------------------------------------
+    def superseded(self, songs_outside_loose):
+        """Loose copies whose album is now imported and in Navidrome: [{id, path,
+        title, artist, album, new_song}]. songs_outside_loose: Navidrome songs of the
+        other libraries, [{song_id, title, artist, mbid}]."""
+        from .lifecycle import track_id
+
+        if self.cfg.gate.loose_after_upgrade == "keep":
+            return []
+        by_mbid = {s["mbid"].lower(): s for s in songs_outside_loose if s.get("mbid")}
+        by_name = {(norm(s["title"]), norm(s["artist"])): s for s in songs_outside_loose}
+        out = []
+        for r in self.requests(("imported", "owned")):
+            for t in r["tracks"]:
+                new = (t.get("mbid") and by_mbid.get(t["mbid"].lower())) or by_name.get(
+                    (norm(t["title"]), norm(t["artist"]))
+                )
+                if new and new["song_id"] != t.get("navidrome_id"):
+                    out.append(
+                        {
+                            "id": track_id(t["path"]),
+                            "path": t["path"],
+                            "title": t["title"],
+                            "artist": t["artist"],
+                            "album": f"{r['artist']} - {r['title']}",
+                            "old_song": t.get("navidrome_id"),
+                            "new_song": new["song_id"],
+                        }
+                    )
+        return out
