@@ -57,6 +57,16 @@ live version, remaster or cover you meant. Two ways to take control:
   can be set for the whole request or per track. Each review shows
   `expires_at` and `on_timeout`.
 
+- **Waiting for an uploader**: when the last file left is held in its uploader's
+  queue, the track is set aside as `waiting_for_uploader` instead of failing after
+  `start_timeout_s`. It's checked every minute until the file arrives (then it's
+  registered as usual), fails, or `"queue_wait"` runs out (seconds; 48 hours unless
+  the request or `queue_wait_s` says otherwise, at most `queue_wait_max_s`; 0 gives
+  up after `start_timeout_s` as before). Waiting doesn't hold up other tracks, and
+  survives restarts. `cancel` or `retry` stop the wait. A request is `settled` once
+  every track is final, awaiting review or waiting for an uploader
+  (`waiting_for_uploader` lists them).
+
 A re-request with the same words finds a file trawlerr fetched earlier even when
 the file's own tags word the track differently ("Song (Single Edit)" for "Song
 (Single Version)"): trawlerr remembers which request fetched which file.
@@ -81,7 +91,7 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/v1/health` | `{"status": "ok", "version": ...}` |
-| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "review_window"?: 3600, "on_timeout"?: "expire", "tracks": [{"artist", "title", "mbid"?, "isrc"?, "album"?, "length"?, "review"?, "review_window"?, "on_timeout"?}]}` (each track needs an `mbid`, an `isrc`, or an `artist` and `title`; an ISRC, as in streaming-service exports, finds the exact recording). Returns `202 {"id": ...}`. |
+| `POST /api/v1/requests` | Body `{"client": "my-bot", "review": false, "review_window"?: 3600, "on_timeout"?: "expire", "queue_wait"?: 172800, "tracks": [{"artist", "title", "mbid"?, "isrc"?, "album"?, "length"?, "review"?, "review_window"?, "on_timeout"?, "queue_wait"?}]}` (each track needs an `mbid`, an `isrc`, or an `artist` and `title`; an ISRC, as in streaming-service exports, finds the exact recording). Returns `202 {"id": ...}`. |
 | `GET /api/v1/requests/{id}` | Status: `done` (all finished), `settled` (nothing left for trawlerr to do), `needs_review` (track numbers), `progress`; per track `n`, `state` (`queued`, `working`, `awaiting_review`, `in_library`, `fetched`, `not_found`, `failed`, `expired`, `cancelled`), `reason`, `navidrome_id`, `recording` (with `identified` and `version`), `source`, `timings`, and `review` while awaiting review. |
 | `POST /api/v1/requests/{id}/tracks/{n}` | A decision for one track (see above). |
 | `GET /api/v1/recordings?artist=&title=&album=&limit=` | MusicBrainz recordings that fit, best first, with a third of the list kept for live and other versions; `album` narrows it to that release (the surest way to get the album version among hundreds of reissues). |

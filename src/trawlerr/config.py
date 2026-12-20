@@ -58,6 +58,10 @@ class Acquire:
     # and the longest any request may ask for
     review_window_s: int = 3600
     review_window_max_s: int = 7 * 86400
+    # how long the last file left may wait in its uploader's queue (set aside, checked
+    # every minute), unless the request says otherwise, and the longest it may ask for
+    queue_wait_s: int = 48 * 3600
+    queue_wait_max_s: int = 7 * 86400
 
 
 @dataclass

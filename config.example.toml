@@ -39,3 +39,5 @@ duration_tolerance_s = 3.0
 max_candidates = 8
 review_window_s = 3600               # how long a review waits for an answer, unless the request says
 review_window_max_s = 604800         # the longest a request may ask for (7 days)
+queue_wait_s = 172800                # how long the last file may wait in its uploader's queue (48 h)
+queue_wait_max_s = 604800            # the longest a request may ask for (7 days)
