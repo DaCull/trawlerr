@@ -181,11 +181,18 @@ def cmd_get(cfg, args):
         print(json.dumps(status, indent=2))
 
 
+def _verdicts(t):
+    return "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items()) or "no users"
+
+
 def cmd_cleanup(cfg, args):
     from .util import http_json
 
     base = args.url or f"http://127.0.0.1:{cfg.server.port}"
     headers = {"X-Api-Key": args.api_key or cfg.server.api_key}
+    if args.policy:
+        print(json.dumps(http_json("GET", f"{base}/api/v1/lifecycle/policy", headers=headers), indent=2))
+        return 0
     if args.sync:
         users = http_json("POST", f"{base}/api/v1/lifecycle/sync", headers=headers)["users"]
         for name, u in users.items():
@@ -198,7 +205,7 @@ def cmd_cleanup(cfg, args):
     if args.remove:
         out = http_json("POST", f"{base}/api/v1/lifecycle/cleanup", headers=headers, body={"remove": args.remove})
         for t in out["removed"]:
-            print(f"removed {t['id']}  {t['artist']} - {t['title']}  ({'; '.join(t['reasons'])})")
+            print(f"removed {t['id']}  {t['artist']} - {t['title']}  ({t['reason']})")
         for i, why in out["refused"].items():
             print(f"not removed {i}: {why}")
         if args.json:
@@ -212,16 +219,27 @@ def cmd_cleanup(cfg, args):
         print(report["note"] + " (trawlerr cleanup --sync reads them now)")
         return 0
     read = time.strftime("%Y-%m-%d %H:%M", time.localtime(report["signals_read"]))
-    print(f"loose tracks nobody seems to want (signals read {read}); nothing is removed until you say:")
-    for t in report["proposed"]:
-        print(f"  {t['id']}  {t['artist']} - {t['title']}: {'; '.join(t['reasons'])}")
-    if not report["proposed"]:
+    print(f"signals read {read}; {report['kept']} kept, {report['undecided']} with no verdict")
+    if report.get("waiting_for"):
+        print(f"reading signals failed for {', '.join(report['waiting_for'])}: nothing is proposed for purging")
+    print("to purge (nothing is removed until you say):")
+    for t in report["purge"]:
+        print(f"  {t['id']}  {t['artist']} - {t['title']}: {_verdicts(t)}")
+    if not report["purge"]:
         print("  (none)")
+    if report["upgrade"]:
+        print("worth the whole album (not acted on yet):")
+        for t in report["upgrade"]:
+            print(f"  {t['artist']} - {t['title']}: {_verdicts(t)}")
+    if report["blocked"]:
+        print("blocked (per user; not enforced on requests yet):")
+        for t in report["blocked"]:
+            print(f"  {t['artist']} - {t['title']}: for {', '.join(t['decision']['blocked_for'])}")
     if report["unjudged"]:
-        print(f"{len(report['unjudged'])} loose tracks couldn't be judged:")
+        print(f"{len(report['unjudged'])} tracks couldn't be judged:")
         for t in report["unjudged"][:20]:
             print(f"  {t['artist']} - {t['title']}: {t['why']}")
-    if report["proposed"]:
+    if report["purge"]:
         print("remove some with: trawlerr cleanup --remove <id> [<id> ...]")
     return 0
 
@@ -247,9 +265,10 @@ def main(argv=None):
     g.add_argument("--api-key", help="API key (default: from the config)")
     g.add_argument("--json", action="store_true", help="print the final status as JSON")
     g.add_argument("--review", action="store_true", help="choose the file yourself before it downloads")
-    c = sub.add_parser("cleanup", help="loose tracks nobody seems to want; removes only the ones you name")
+    c = sub.add_parser("cleanup", help="what the lifecycle policy makes of tracks; removes only what you name")
     c.add_argument("--sync", action="store_true", help="read stars, ratings, plays and playlists from Navidrome first")
     c.add_argument("--remove", nargs="+", metavar="ID", help="remove these proposed tracks (IDs from the report)")
+    c.add_argument("--policy", action="store_true", help="show the rules and settings in effect")
     c.add_argument("--url", help="service URL (default: this machine, configured port)")
     c.add_argument("--api-key", help="API key (default: from the config)")
     c.add_argument("--json", action="store_true")

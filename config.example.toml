@@ -44,14 +44,50 @@ queue_wait_max_s = 604800            # the longest a request may ask for (7 days
 
 [lifecycle]
 signals_every_s = 3600               # how often stars, ratings, plays and playlists are read from Navidrome
-loose_library = "Loose tracks"       # the Navidrome library over the loose store
-dislike_rating = 1                   # rated this or lower by anyone: disliked
-like_rating = 4                      # rated this or higher, or starred, by anyone: never proposed
-unplayed_days = 60                   # this long in the library, never played, in no playlist: proposed
+loose_library = "Loose tracks"       # the Navidrome library over the loose store (the only one removed from)
+read_libraries = []                  # libraries signals are read from ([] = all)
+judge_libraries = ["Loose tracks"]   # libraries whose tracks are judged and reported
+playlist_active_days = 30            # a playlist with a play this recent protects its tracks
+combine = { upgrade = "any", keep = "any", purge = "all" }   # how users' verdicts add up: any / all / never
 
-# Users whose stars, ratings and plays count, each with a Navidrome API key from their
-# own account (Players & API keys). With none listed, the user [navidrome].api_key
-# belongs to is the only one.
+# The rules, checked in order per user; the first that matches gives that user's
+# verdict: upgrade, keep, purge, block or none. Leave them out to get these defaults.
+# Conditions: starred, rating_min, rating_max, unrated, plays_min, plays_max,
+# never_played, days_added_min, days_added_max, days_since_played_min,
+# in_playlist (any / active / none / no_active).
+# [[lifecycle.rules]]
+# name = "starred"
+# when = { starred = true }
+# then = "upgrade"
+# [[lifecycle.rules]]
+# name = "rated 4 or 5"
+# when = { rating_min = 4 }
+# then = "upgrade"
+# [[lifecycle.rules]]
+# name = "rated 1"
+# when = { rating_max = 1 }
+# then = "block"
+# [[lifecycle.rules]]
+# name = "played 5+ times"
+# when = { plays_min = 5 }
+# then = "upgrade"
+# [[lifecycle.rules]]
+# name = "in a playlist played lately"
+# when = { in_playlist = "active" }
+# then = "keep"
+# [[lifecycle.rules]]
+# name = "played"
+# when = { plays_min = 1 }
+# then = "keep"
+# [[lifecycle.rules]]
+# name = "never played in 60 days"
+# when = { never_played = true, days_added_min = 60 }
+# then = "purge"
+
+# Users whose signals count, each with a Navidrome API key from their own account
+# (Players & API keys). With none listed, the user [navidrome].api_key belongs to is
+# the only one. A user can have their own rules (replacing the ones above):
 # [[users]]
 # name = "someone"
 # navidrome_api_key = ""
+# rules = [ { when = { rating_max = 2 }, then = "block" }, { when = {}, then = "keep" } ]

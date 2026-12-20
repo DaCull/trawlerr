@@ -66,13 +66,15 @@ class Acquire:
 
 @dataclass
 class Lifecycle:
-    """Reading what users think of tracks, and proposing loose tracks to remove."""
+    """Reading what users think of tracks, and what to do about it (see policy.py)."""
 
     signals_every_s: int = 3600  # how often stars, ratings, plays and playlists are read
     loose_library: str = "Loose tracks"  # the Navidrome library over the loose store
-    dislike_rating: int = 1  # rated this or lower by anyone: disliked
-    like_rating: int = 4  # rated this or higher (or starred) by anyone: liked, never proposed
-    unplayed_days: int = 60  # in the library this long, never played, in no playlist: proposed
+    read_libraries: list = field(default_factory=list)  # libraries signals are read from ([] = all)
+    judge_libraries: list = field(default_factory=lambda: ["Loose tracks"])  # judged and reported
+    playlist_active_days: int = 30  # a playlist with a play this recent is active
+    combine: dict = field(default_factory=dict)  # per verdict: any / all / never (defaults in policy.py)
+    rules: list = field(default_factory=list)  # [[lifecycle.rules]] (defaults in policy.py)
 
 
 @dataclass
@@ -82,6 +84,7 @@ class User:
 
     name: str = ""
     navidrome_api_key: str = ""
+    rules: list = field(default_factory=list)  # their own rules, replacing [[lifecycle.rules]]
 
 
 @dataclass
@@ -110,11 +113,14 @@ def load(path=None):
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     cfg = Config()
+    from .policy import COMBINE, DEFAULT_COMBINE, DEFAULT_RULES, parse_rules
+
     for i, u in enumerate(raw.pop("users", [])):
-        unknown = set(u) - {"name", "navidrome_api_key"}
+        unknown = set(u) - {"name", "navidrome_api_key", "rules"}
         if unknown or not u.get("name"):
             raise ValueError(f"[[users]] entry {i + 1} in {path}: needs a name; unknown {sorted(unknown)}")
-        cfg.users.append(User(u["name"], u.get("navidrome_api_key", "")))
+        rules = parse_rules(u.get("rules") or [], f"users {u['name']!r}")
+        cfg.users.append(User(u["name"], u.get("navidrome_api_key", ""), rules))
     for section, values in raw.items():
         target = getattr(cfg, section, None)
         if target is None:
@@ -123,6 +129,12 @@ def load(path=None):
             if not hasattr(target, key):
                 raise ValueError(f"unknown setting {section}.{key} in {path}")
             setattr(target, key, value)
+    lc = cfg.lifecycle
+    lc.rules = parse_rules(lc.rules, "[[lifecycle.rules]]") if lc.rules else list(DEFAULT_RULES)
+    for verdict, how in lc.combine.items():
+        if verdict not in DEFAULT_COMBINE or how not in COMBINE:
+            raise ValueError(f"lifecycle.combine: {verdict} = {how!r}? (upgrade/keep/purge = any/all/never)")
+    lc.combine = {**DEFAULT_COMBINE, **lc.combine}
     for (section, key), env in SECRETS_FROM_ENV.items():
         if os.environ.get(env):
             setattr(getattr(cfg, section), key, os.environ[env])

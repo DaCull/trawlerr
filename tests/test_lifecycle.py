@@ -1,10 +1,11 @@
-"""Signals from Navidrome and the loose-track cleanup report (fake Navidrome)."""
+"""Signals from Navidrome, the lifecycle policy, and the cleanup report (fake Navidrome)."""
 
 import pytest
 
 from trawlerr.config import Config, User
 from trawlerr.lifecycle import DAY, Lifecycle, track_id
 from trawlerr.navidrome import Navidrome
+from trawlerr.policy import Policy, Rule, View, combine, parse_rules
 
 NOW = 1_800_000_000.0
 
@@ -15,19 +16,20 @@ def iso(ts):
     return datetime.fromtimestamp(ts, UTC).isoformat().replace("+00:00", "Z")
 
 
-def song(sid, title, artist, days_old, **user):
+def song(sid, title, days_old, artist="Example Band", **user):
     return {"id": sid, "title": title, "artist": artist, "created": iso(NOW - days_old * DAY), **user}
 
 
 class FakeNav:
     """One server; each API key sees the same songs with its own plays and ratings."""
 
-    def __init__(self, libraries, per_user, playlists, names):
+    def __init__(self, libraries, per_user, playlists, names, hidden=None):
         self.libraries_, self.per_user, self.playlists_, self.names = libraries, per_user, playlists, names
+        self.hidden = hidden if hidden is not None else {}
         self.key, self.scans, self.fail = "owner-key", 0, set()
 
     def as_user(self, key):
-        other = FakeNav(self.libraries_, self.per_user, self.playlists_, self.names)
+        other = FakeNav(self.libraries_, self.per_user, self.playlists_, self.names, self.hidden)
         other.key, other.fail = key, self.fail
         return other
 
@@ -37,7 +39,8 @@ class FakeNav:
     def libraries(self):
         if self.key in self.fail:
             raise RuntimeError("Navidrome getMusicFolders failed: wrong key")
-        return [{"id": i, "name": name} for i, (name, _) in enumerate(self.libraries_, 1)]
+        hidden = self.hidden.get(self.key, set())
+        return [{"id": i, "name": n} for i, (n, _) in enumerate(self.libraries_, 1) if n not in hidden]
 
     def songs(self, library_id):
         _, songs = self.libraries_[library_id - 1]
@@ -77,22 +80,31 @@ def loose(path, title, artist="Example Band", mbid=""):
 @pytest.fixture
 def world(tmp_path):
     loose_songs = [
-        song("s1", "Night Drive", "Example Band", 90),  # rated 1 by me
-        song("s2", "Day Drive", "Example Band", 90),  # rated 1 by me, starred by guest
-        song("s3", "Old Silence", "Example Band", 90),  # never played, no playlist
-        song("s4", "Old Silence (Listed)", "Example Band", 90),  # never played, in a playlist
-        song("s5", "New Silence", "Example Band", 5),  # never played, but new
-        song("s6", "Played Once", "Example Band", 90),  # played
-        song("s7", "Twin", "Example Band", 90),  # two copies with the same tags
-        song("s8", "Twin", "Example Band", 90),
-        song("s9", "Renamed In Navidrome", "Other Artist", 90),  # matched by the fetch-time ID
+        song("s1", "Night Drive", 90),  # me: rated 1
+        song("s2", "Day Drive", 90),  # me: rated 1; guest: starred
+        song("s3", "Old Silence", 90),  # never played; only in a playlist nobody plays
+        song("s4", "Old Silence (Listed)", 90),  # never played, but in a playlist played lately
+        song("s5", "New Silence", 5),  # never played, but new
+        song("s6", "Played Once", 90),  # played
+        song("s7", "Twin", 90),  # two copies with the same tags
+        song("s8", "Twin", 90),
+        song("s9", "Renamed In Navidrome", 90, "Other Artist"),  # guest: rated 1; matched by fetch-time ID
     ]
-    main_songs = [song("m1", "Night Drive", "Example Band", 900, playCount=3)]  # never proposed
+    main_songs = [song("m1", "Night Drive", 900, playCount=3), song("m2", "Forgotten", 900)]
     per_user = {
         "me-key": {"s1": {"userRating": 1}, "s2": {"userRating": 1}, "s6": {"playCount": 2, "played": iso(NOW)}},
-        "guest-key": {"s2": {"starred": iso(NOW - DAY)}, "s9": {"userRating": 1}},
+        "guest-key": {
+            "s2": {"starred": iso(NOW - DAY)},
+            "s9": {"userRating": 1},
+            "s6": {"playCount": 1, "played": iso(NOW - 2 * DAY)},
+        },
     }
-    playlists = {"guest-key": [{"id": "p1", "name": "Quiet", "songs": ["s4"]}]}
+    playlists = {
+        "guest-key": [
+            {"id": "p1", "name": "Quiet", "songs": ["s4", "s6"]},  # s6 played lately: active
+            {"id": "p2", "name": "Stale", "songs": ["s3"]},
+        ]
+    }
     nav = FakeNav(
         [("Music", main_songs), ("Loose tracks", loose_songs)],
         per_user,
@@ -116,65 +128,194 @@ def world(tmp_path):
     cfg = Config()
     cfg.users = [User("me", "me-key"), User("guest", "guest-key")]
     lc = Lifecycle(cfg, nav, lib, FakeJobs({"/dl/9.mp3": "s9"}), str(tmp_path / "t.db"), now=lambda: NOW)
-    return lc, nav, lib
+    return lc, nav, lib, cfg
 
 
-def test_cleanup_proposes_only_unwanted_loose_tracks(world):
-    lc, _, _ = world
-    assert lc.proposals()["note"] == "no signals read from Navidrome yet"
+def titles(items):
+    return sorted(t["title"] for t in items)
+
+
+def test_default_policy_with_two_users(world):
+    lc, _, _, _ = world
+    assert lc.decide()["note"] == "no signals read from Navidrome yet"
     summary = lc.sync()
-    assert summary["me"] == {"songs": 10, "with_signals": 4, "playlists": 0}
-    assert summary["guest"]["playlists"] == 1
+    assert summary["me"] == {"songs": 11, "with_signals": 4, "playlists": 0}
+    assert summary["guest"] == {"songs": 11, "with_signals": 4, "playlists": 2}  # m1's plays count for both
 
-    report = lc.proposals()
-    got = {t["title"]: t["reasons"] for t in report["proposed"]}
-    assert got == {
-        "Night Drive": ["rated 1 by me", "never played in 90 days, in no playlist"],
-        "Old Silence": ["never played in 90 days, in no playlist"],
-        # found through the song ID noted when fetched
-        "Renamed": ["rated 1 by guest", "never played in 90 days, in no playlist"],
+    r = lc.decide()
+    # purge needs everyone: block or purge from each user
+    assert titles(r["purge"]) == ["Night Drive", "Old Silence", "Renamed"]
+    night = next(t for t in r["purge"] if t["title"] == "Night Drive")
+    assert night["verdicts"] == {
+        "me": {"verdict": "block", "rule": "rated 1"},
+        "guest": {"verdict": "purge", "rule": "never played in 60 days"},
     }
-    # starred by someone (Day Drive), in a playlist, too new, played, or in the main
-    # library: never proposed
-    unjudged = {t["path"]: t["why"] for t in report["unjudged"]}
-    assert unjudged == {
+    # one user's star outweighs the other's dislike (which still blocks it for them)
+    assert titles(r["upgrade"]) == ["Day Drive"]
+    blocked = {t["title"]: t["decision"]["blocked_for"] for t in r["blocked"]}
+    assert blocked == {"Night Drive": ["me"], "Day Drive": ["me"], "Renamed": ["guest"]}
+    # in a playlist played lately (kept); played (kept); new (no verdict yet)
+    assert r["kept"] == 2 and r["undecided"] == 1
+    assert {t["path"]: t["why"] for t in r["unjudged"]} == {
         "/dl/7a.mp3": "two copies with the same tags",
         "/dl/7b.mp3": "two copies with the same tags",
-        "/dl/10.mp3": "not in Navidrome",
+        "/dl/10.mp3": "not in Navidrome (yet)",
     }
+    # the main library isn't judged unless asked
+    assert all(t["library"] == "Loose tracks" for t in r["purge"] + r["upgrade"])
 
-    signals = {t["title"]: t for t in lc.loose()}
-    assert signals["Old Silence (Listed)"]["playlists"] == ["Quiet (guest)"]
-    assert signals["Played Once"]["signals"][0]["play_count"] == 2
+    blocks = {(b["user"], b["title"]) for b in lc.blocks()}
+    # by the loose store's own tags: what a request for it would be checked against
+    assert blocks == {("me", "night drive"), ("me", "day drive"), ("guest", "renamed")}
 
 
-def test_remove_takes_only_current_proposals(world):
-    lc, nav, lib = world
+def test_a_changed_rating_lifts_the_block(world):
+    lc, nav, _, _ = world
     lc.sync()
+    nav.per_user["me-key"]["s1"] = {"userRating": 5}
+    lc.sync()
+    assert ("me", "night drive") not in {(b["user"], b["title"]) for b in lc.blocks()}
+    assert "Night Drive" in titles(lc.decide()["upgrade"])
+
+
+def test_remove_takes_only_current_purges_of_loose_tracks(world):
+    lc, nav, lib, cfg = world
+    cfg.lifecycle.judge_libraries = ["Loose tracks", "Music"]
+    lc.sync()
+    r = lc.decide()
+    forgotten = next(t for t in r["purge"] if t["title"] == "Forgotten")  # main library, judged
+    assert forgotten["path"] is None and forgotten["library"] == "Music"
     night = track_id("/dl/1.mp3")
-    out = lc.remove([night, track_id("/dl/6.mp3"), "nonsense"])
+    out = lc.remove([night, track_id("/dl/6.mp3"), forgotten["id"], "nonsense"])
     assert [t["title"] for t in out["removed"]] == ["Night Drive"]
-    assert set(out["refused"]) == {track_id("/dl/6.mp3"), "nonsense"}
+    assert "only loose tracks can be removed" in out["refused"][forgotten["id"]]
+    assert set(out["refused"]) == {track_id("/dl/6.mp3"), forgotten["id"], "nonsense"}
     assert lib.unregistered == ["/dl/1.mp3"] and nav.scans == 1
-    assert lc.removed()[0]["reason"] == "rated 1 by me; never played in 90 days, in no playlist"
+    assert lc.removed()[0]["reason"] == "me: rated 1; guest: never played in 60 days"
     assert lc.remove([night])["refused"]  # gone now
+    # its block outlives the file, so it can be kept from coming back; a kept copy of
+    # the same song in the main library (played) doesn't lift it
+    assert ("me", "night drive") in {(b["user"], b["title"]) for b in lc.blocks()}
 
 
-def test_one_users_failure_doesnt_stop_the_others(world):
-    lc, nav, _ = world
+def test_a_user_who_cant_see_the_library_has_no_say(world):
+    lc, nav, _, _ = world
+    nav.hidden["guest-key"] = {"Loose tracks"}
+    lc.sync()
+    r = lc.decide()
+    # Day Drive: only my dislike counts now
+    assert "Day Drive" in titles(r["purge"]) and not r["upgrade"]
+
+
+def test_a_users_own_rules(world):
+    lc, _, _, cfg = world
+    cfg.users[1].rules = [Rule({}, "keep", "keeps everything")]
+    lc.sync()
+    r = lc.decide()
+    assert r["purge"] == []  # the guest keeps everything they can see
+    assert lc.describe()["users"]["guest"] == [{"name": "keeps everything", "when": {}, "then": "keep"}]
+
+
+def test_nothing_is_purged_while_a_users_signals_are_missing(world):
+    lc, nav, _, _ = world
     nav.fail.add("guest-key")
     out = lc.sync()
-    assert "error" in out["guest"] and out["me"]["songs"] == 10
-    syncs = {r["user"]: r for r in lc.last_syncs()}
-    assert syncs["guest"]["error"] and not syncs["me"]["error"]
-    # proposals still come from the users that were read
-    assert any(t["title"] == "Night Drive" for t in lc.proposals()["proposed"])
+    assert "error" in out["guest"] and out["me"]["songs"] == 11
+    r = lc.decide()
+    assert r["purge"] == [] and r["waiting_for"] == ["guest"]
+    assert "Night Drive" in titles(r["blocked"])  # my block still stands
 
 
 def test_without_users_the_owner_of_the_navidrome_key_counts(tmp_path, world):
-    _, nav, lib = world
+    _, nav, lib, _ = world
     lc = Lifecycle(Config(), nav, lib, None, str(tmp_path / "o.db"), now=lambda: NOW)
     assert set(lc.sync()) == {"me"}
+
+
+def test_read_libraries_limits_what_is_read(world):
+    lc, _, _, cfg = world
+    cfg.lifecycle.read_libraries = ["Loose tracks"]
+    assert lc.sync()["me"]["songs"] == 9
+
+
+# -- the policy on its own ----------------------------------------------------------
+def test_rules_first_match_and_conditions():
+    p = Policy()
+    now = NOW
+    assert p.verdict(View(starred=True, rating=1), now) == ("upgrade", "starred")
+    assert p.verdict(View(rating=1, plays=9), now) == ("block", "rated 1")
+    assert p.verdict(View(plays=5), now)[0] == "upgrade"
+    assert p.verdict(View(plays=1), now)[0] == "keep"
+    assert p.verdict(View(active_playlists=1, playlists=1, added=now - 99 * DAY), now)[0] == "keep"
+    assert p.verdict(View(playlists=1, added=now - 99 * DAY), now)[0] == "purge"  # playlist nobody plays
+    assert p.verdict(View(added=now - 10 * DAY), now) == ("none", "")
+    stale = Rule({"days_since_played_min": 365, "plays_max": 2}, "purge")
+    assert Policy(rules=[stale]).verdict(View(plays=1, last_played=now - 400 * DAY), now)[0] == "purge"
+    assert Policy(rules=[stale]).verdict(View(plays=0), now)[0] == "none"  # never played: no last play
+
+
+def test_combining():
+    p = Policy()
+    assert combine(p, {"a": "purge", "b": "block"}) == {
+        "upgrade": False,
+        "keep": False,
+        "purge": True,
+        "blocked_for": ["b"],
+    }
+    assert combine(p, {"a": "purge", "b": "none"})["purge"] is False  # purge needs everyone
+    assert combine(p, {"a": "purge", "b": "keep"})["keep"] is True
+    assert combine(p, {})["purge"] is False
+    loose = Policy(combine={"upgrade": "any", "keep": "any", "purge": "any"})
+    assert combine(loose, {"a": "purge", "b": "none"})["purge"] is True
+    assert combine(Policy(combine={"upgrade": "never", "keep": "any", "purge": "all"}), {"a": "upgrade"}) == {
+        "upgrade": False,
+        "keep": True,  # an upgrade verdict still keeps
+        "purge": False,
+        "blocked_for": [],
+    }
+
+
+def test_rules_and_users_in_the_config(tmp_path):
+    from trawlerr import config
+
+    p = tmp_path / "t.toml"
+    p.write_text(
+        '[lifecycle]\njudge_libraries = ["Loose tracks", "Music"]\ncombine = {purge = "any"}\n'
+        '[[lifecycle.rules]]\nname = "liked"\nwhen = {rating_min = 3}\nthen = "keep"\n'
+        '[[lifecycle.rules]]\nwhen = {never_played = true, days_added_min = 30, in_playlist = "no_active"}\n'
+        'then = "purge"\n'
+        '[[users]]\nname = "me"\nnavidrome_api_key = "k"\n'
+        '[[users]]\nname = "guest"\nrules = [{when = {}, then = "keep"}]\n'
+    )
+    cfg = config.load(str(p))
+    assert [r.label() for r in cfg.lifecycle.rules] == [
+        "liked",
+        "never_played=True, days_added_min=30, in_playlist=no_active",
+    ]
+    assert cfg.lifecycle.combine == {"upgrade": "any", "keep": "any", "purge": "any"}
+    assert cfg.users[1].rules[0].then == "keep"
+    assert "users 'guest': navidrome_api_key must be set" in config.problems(cfg)
+    p.write_text("[lifecycle]\nunused = 1\n")
+    with pytest.raises(ValueError, match="unknown setting"):
+        config.load(str(p))
+    p.write_text("")  # without rules in the config, the defaults apply
+    assert config.load(str(p)).lifecycle.rules[0].label() == "starred"
+    for bad in (
+        '[[lifecycle.rules]]\nwhen = {loudness = 3}\nthen = "keep"\n',
+        '[[lifecycle.rules]]\nwhen = {rating_min = "4"}\nthen = "keep"\n',
+        '[[lifecycle.rules]]\nwhen = {in_playlist = "sometimes"}\nthen = "keep"\n',
+        '[[lifecycle.rules]]\nthen = "delete"\n',
+        '[lifecycle]\ncombine = {purge = "most"}\n',
+        '[[users]]\nname = "me"\npassword = "x"\n',
+    ):
+        p.write_text(bad)
+        with pytest.raises(ValueError):
+            config.load(str(p))
+
+
+def test_parse_rules_reports_where():
+    with pytest.raises(ValueError, match="users 'x' rule 2"):
+        parse_rules([{"then": "keep"}, {"then": "maybe"}], "users 'x'")
 
 
 def test_navidrome_reads_every_song_in_pages():
@@ -202,20 +343,8 @@ def test_navidrome_reads_every_song_in_pages():
     assert nav.playlists() == [{"id": "p", "name": "Quiet", "songs": ["s1", "s3"]}]
 
 
-def test_users_in_the_config(tmp_path):
-    from trawlerr import config
-
-    p = tmp_path / "t.toml"
-    p.write_text('[[users]]\nname = "me"\nnavidrome_api_key = "k"\n[[users]]\nname = "guest"\n')
-    cfg = config.load(str(p))
-    assert [u.name for u in cfg.users] == ["me", "guest"]
-    assert "users 'guest': navidrome_api_key must be set" in config.problems(cfg)
-    p.write_text('[[users]]\nname = "me"\npassword = "x"\n')
-    with pytest.raises(ValueError, match="unknown"):
-        config.load(str(p))
-
-
 def test_api_and_cli(tmp_path, world, capsys):
+    import json
     import threading
     from http.server import ThreadingHTTPServer
 
@@ -224,7 +353,7 @@ def test_api_and_cli(tmp_path, world, capsys):
     from trawlerr.app import App
     from trawlerr.util import HttpError, http_json
 
-    _, nav, lib = world
+    _, nav, lib, _ = world
     cfg = Config()
     cfg.server.api_key = "k" * 20
     cfg.server.database = str(tmp_path / "api.db")
@@ -239,12 +368,22 @@ def test_api_and_cli(tmp_path, world, capsys):
         assert "no signals read from Navidrome yet" in capsys.readouterr().out
         cli.main(["cleanup", "--sync", *common])
         out = capsys.readouterr().out
-        assert "me: 10 songs, 4 played/rated/starred, 0 playlists" in out
-        assert f"{track_id('/dl/3.mp3')}  Example Band - Old Silence: never played in 90 days" in out
-        assert "4 loose tracks couldn't be judged" in out  # no fetch record for the renamed one here
+        assert "me: 11 songs, 4 played/rated/starred, 0 playlists" in out
+        line = f"{track_id('/dl/3.mp3')}  Example Band - Old Silence: me: never played in 60 days; guest: never"
+        assert line in out
+        assert (
+            "worth the whole album (not acted on yet):\n  Example Band - Day Drive: me: rated 1; guest: starred" in out
+        )
+        assert "Example Band - Night Drive: for me" in out
+        assert "4 tracks couldn't be judged" in out  # no fetch record for the renamed one here
+
+        cli.main(["cleanup", "--policy", *common])
+        policy = json.loads(capsys.readouterr().out)
+        assert policy["default"]["combine"]["purge"] == "all" and policy["libraries"]["removable"] == ["Loose tracks"]
 
         signals = http_json("GET", f"{base}/api/v1/lifecycle/signals", headers=h)
         assert {s["user"] for s in signals["syncs"]} == {"me", "guest"} and len(signals["tracks"]) == 10
+        assert http_json("GET", f"{base}/api/v1/lifecycle/blocks?user=guest", headers=h)["blocks"] == []
         with pytest.raises(HttpError) as e:
             http_json("POST", f"{base}/api/v1/lifecycle/cleanup", headers=h, body={"remove": "all"})
         assert e.value.status == 400
