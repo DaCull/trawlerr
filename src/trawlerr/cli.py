@@ -287,12 +287,14 @@ def cmd_albums(cfg, args):
     base, headers = _service(cfg, args)
     code = 0
     for action, done, ids in (("approve", "approved", args.approve or []), ("reject", "rejected", args.reject or [])):
-        for rid in ids:
+        for ref in ids:
+            rid, _, option = ref.partition("/")
+            body = {"action": action, **({"option": int(option)} if option.isdigit() else {})}
             try:
-                r = http_json("POST", f"{base}/api/v1/albums/{rid}", headers=headers, body={"action": action})
-                print(f"{done} {rid}: {r['artist']} - {r['title']} ({r['state']})")
+                r = http_json("POST", f"{base}/api/v1/albums/{rid}", headers=headers, body=body)
+                print(f"{done} {ref}: {r['artist']} - {r['title']} ({r['state']})")
             except HttpError as e:
-                print(f"not {done} {rid}: {e.body}")
+                print(f"not {done} {ref}: {e.body}")
                 code = 1
     out = http_json("GET", f"{base}/api/v1/albums", headers=headers)
     if args.json:
@@ -304,12 +306,17 @@ def cmd_albums(cfg, args):
     for r in shown:
         who = ", ".join(r["requested_by"]) or "?"
         tracks = "; ".join(t["title"] for t in r["tracks"])
-        line = f"  {r['id']}  {r['state']:<9} {r['artist']} - {r['title']} [{r['type'] or '?'}] for {who} ({tracks})"
+        flag = f" {r['flag'].upper()}" if r.get("flag") else ""
+        line = (
+            f"  {r['id']}  {r['state']:<9} {r['artist']} - {r['title']} [{r['type'] or '?'}]{flag} for {who} ({tracks})"
+        )
         print(line + (f": {r['note']}" if r.get("note") else ""))
+        for n, o in enumerate(r.get("options") or [], 1):
+            print(f"      or /{n}: {o['artist']} - {o['title']} [{o['type']}], {o['why']}")
     if not shown:
         print("  (none open; --all shows finished ones)")
     if any(r["state"] == "held" for r in shown):
-        print("approve with: trawlerr albums --approve <id> [<id> ...]   (or --reject)")
+        print("approve with: trawlerr albums --approve <id> [<id> ...]   (<id>/1 for an alternative; or --reject)")
     return code
 
 
@@ -342,7 +349,9 @@ def main(argv=None):
     c.add_argument("--api-key", help="API key (default: from the config)")
     c.add_argument("--json", action="store_true")
     a = sub.add_parser("albums", help="album upgrades waiting at the tracker gate")
-    a.add_argument("--approve", nargs="+", metavar="ID", help="let these go to Lidarr (within the caps)")
+    a.add_argument(
+        "--approve", nargs="+", metavar="ID", help="let these go to Lidarr (within the caps); ID/1: its alternative"
+    )
     a.add_argument("--reject", nargs="+", metavar="ID")
     a.add_argument("--all", action="store_true", help="include finished and rejected ones")
     a.add_argument("--url", help="service URL (default: this machine, configured port)")

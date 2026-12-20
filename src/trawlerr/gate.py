@@ -12,8 +12,14 @@ in search_timeout_days), and then the loose copy is superseded: proposed for
 removal (the default), removed, or kept ([gate] loose_after_upgrade). Removing it
 re-points every user's own playlists to the album copy first.
 
+A live or compilation pick (the only album with that exact recording) is flagged,
+offered with the artist's studio album as an alternative when there is one, and
+waits for the admin whatever `hold` says ([gate] hold_flagged); approving
+"<id>/1" takes the alternative instead.
+
 States: held -> approved -> adding (artist being added) -> searching -> imported;
-or rejected, not_found, failed; "owned" when Lidarr already has the album."""
+or rejected, not_found, failed, merged (an alternative another request already
+had); "owned" when Lidarr already has the album."""
 
 import hashlib
 import json
@@ -31,9 +37,10 @@ CREATE TABLE IF NOT EXISTS album_requests (
     id TEXT PRIMARY KEY, releasegroup TEXT UNIQUE NOT NULL, title TEXT, artist TEXT, artist_mbid TEXT,
     type TEXT, requested_by TEXT NOT NULL, tracks TEXT NOT NULL, state TEXT NOT NULL, note TEXT,
     created REAL NOT NULL, decided REAL, decided_by TEXT, sent REAL, lidarr_album_id INTEGER,
-    imported REAL
+    imported REAL, flag TEXT, options TEXT
 );
 """
+ALBUM_KEYS = ("releasegroup", "title", "artist", "artist_mbid", "type")
 DAY = 86400
 OPEN = ("held", "approved", "adding", "searching")
 ADD_WAIT_S = DAY  # an added artist's album should show up in Lidarr within this
@@ -53,6 +60,10 @@ class Gate:
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(album_requests)")}
+            for col in ("flag", "options"):  # a 0.5.0/0.5.1 database
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE album_requests ADD COLUMN {col} TEXT")
 
     # -- the queue ------------------------------------------------------------------------
     def requests(self, states=None):
@@ -60,6 +71,8 @@ class Gate:
             rows = [dict(r) for r in self.conn.execute("SELECT * FROM album_requests ORDER BY created")]
         for r in rows:
             r["requested_by"], r["tracks"] = json.loads(r["requested_by"]), json.loads(r["tracks"])
+            r["options"] = json.loads(r["options"]) if r.get("options") is not None else None
+            r["flag"] = r.get("flag") or ""
         return [r for r in rows if not states or r["state"] in states]
 
     def get(self, rid):
@@ -68,7 +81,7 @@ class Gate:
     def _save(self, r):
         with self.lock, self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     r["id"],
                     r["releasegroup"],
@@ -86,6 +99,8 @@ class Gate:
                     r.get("sent"),
                     r.get("lidarr_album_id"),
                     r.get("imported"),
+                    r.get("flag") or "",
+                    json.dumps(r["options"]) if r.get("options") is not None else None,
                 ),
             )
 
@@ -98,9 +113,15 @@ class Gate:
         syncs = self.lifecycle.last_syncs() if self.lifecycle else []
         return syncs[0]["user"] if syncs else ""
 
-    def _held(self, users):
+    def _held(self, users, flag=""):
         hold = self.cfg.gate.hold
+        if flag and self.cfg.gate.hold_flagged:
+            return True
         return hold == "all" or (hold == "others" and self.admin() not in users)
+
+    @staticmethod
+    def _options(album):
+        return [{k: a.get(k, "") for k in (*ALBUM_KEYS, "why")} for a in album.get("alternatives") or []]
 
     def consider(self, upgrades):
         """Album requests for the loose tracks the policy says to upgrade. Returns the
@@ -125,12 +146,15 @@ class Gate:
             r = known.get(album["releasegroup"])
             if r:
                 changed = False
+                if r.get("options") is None:  # made before alternatives were offered
+                    r["flag"], r["options"] = album.get("flag", ""), self._options(album)
+                    changed = True
                 if track["path"] not in {x["path"] for x in r["tracks"]}:
                     r["tracks"].append(track)
                     changed = True
                 if set(users) - set(r["requested_by"]):
                     r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
-                    if r["state"] == "held" and not self._held(r["requested_by"]):
+                    if r["state"] == "held" and not self._held(r["requested_by"], r["flag"]):
                         r.update(state="approved", decided=self.now(), decided_by="(policy)")
                     changed = True
                 if changed:
@@ -147,8 +171,10 @@ class Gate:
                 "tracks": [track],
                 "state": "held",
                 "created": self.now(),
+                "flag": album.get("flag", ""),
+                "options": self._options(album),
             }
-            if not self._held(users):
+            if not self._held(users, r["flag"]):
                 r.update(state="approved", decided=self.now(), decided_by="(policy)")
             self._save(r)
             known[r["releasegroup"]] = r
@@ -156,10 +182,24 @@ class Gate:
         return unplaced
 
     def decide(self, ids, action, by="admin", note=None):
-        """approve or reject requests. Returns {"done": [...], "refused": {id: why}}."""
+        """approve or reject requests; "<id>/<n>" approves alternative n instead.
+        Returns {"done": [...], "refused": {id: why}}."""
         done, refused = [], {}
-        for rid in ids:
+        for ref in ids:
+            rid, _, option = str(ref).partition("/")
             r = self.get(rid)
+            if r and option:
+                if action != "approve" or r["state"] not in ("held", "rejected"):
+                    refused[ref] = f"only a held or rejected request can switch album (it's {r['state']})"
+                    continue
+                try:
+                    chosen = (r.get("options") or [])[int(option) - 1]
+                    assert int(option) >= 1
+                except (ValueError, IndexError, AssertionError):
+                    refused[ref] = f"no alternative {option}"
+                    continue
+                done.append(self._switch(r, chosen, by, note))
+                continue
             if not r:
                 refused[rid] = "no such album request"
             elif action == "approve" and r["state"] in ("held", "rejected"):
@@ -175,6 +215,26 @@ class Gate:
         if done and action == "approve":
             self.dispatch()
         return {"done": done, "refused": refused}
+
+    def _switch(self, r, chosen, by, note):
+        """Approve an alternative album instead of the pick; merged into the request
+        for that album if there already is one. Returns the approved request's ID."""
+        other = next((x for x in self.requests() if x["releasegroup"] == chosen["releasegroup"]), None)
+        now = self.now()
+        if other and other["id"] != r["id"]:
+            other["tracks"] += [t for t in r["tracks"] if t["path"] not in {x["path"] for x in other["tracks"]}]
+            other["requested_by"] = sorted(set(other["requested_by"]) | set(r["requested_by"]))
+            if other["state"] in ("held", "rejected"):
+                other.update(state="approved", decided=now, decided_by=by, note=note)
+            self._save(other)
+            r.update(state="merged", decided=now, decided_by=by, note=f"its alternative is request {other['id']}")
+            self._save(r)
+            return other["id"]
+        was = {**{k: r[k] for k in ALBUM_KEYS}, "why": "the album this recording is on"}
+        r.update({k: chosen[k] for k in ALBUM_KEYS})
+        r.update(flag="", options=[was], state="approved", decided=now, decided_by=by, note=note)
+        self._save(r)
+        return r["id"]
 
     # -- caps and Lidarr ----------------------------------------------------------------
     def room(self):

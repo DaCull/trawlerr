@@ -96,6 +96,7 @@ class Gate:
     careful loosening these."""
 
     hold: str = "all"  # all / others (requests the admin's signals didn't trigger) / none
+    hold_flagged: bool = True  # a live or compilation pick always waits, whatever `hold` says
     admin: str = ""  # the tracker account holder ("" = the first user)
     per_day: int = 5  # most albums sent to Lidarr in 24 hours (0 = no cap)
     per_week: int = 25  # most in 7 days (0 = no cap)

@@ -121,11 +121,12 @@ def make_handler(app):
                     length = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(min(length, 100_000)) or b"{}")
                     if body.get("action") not in ("approve", "reject"):
-                        raise ValueError('expected {"action": "approve" | "reject", "note"?}')
-                    out = app.gate.decide([m.group(1)], body["action"], body.get("by") or "admin", body.get("note"))
+                        raise ValueError('expected {"action": "approve" | "reject", "option"?: n, "note"?}')
+                    ref = m.group(1) + (f"/{int(body['option'])}" if body.get("option") else "")
+                    out = app.gate.decide([ref], body["action"], body.get("by") or "admin", body.get("note"))
                     if out["refused"]:
-                        return self._send(409, {"error": out["refused"][m.group(1)]})
-                    return self._send(200, app.gate.get(m.group(1)))
+                        return self._send(409, {"error": out["refused"][ref]})
+                    return self._send(200, app.gate.get(out["done"][0]))
                 if method == "GET" and path == "/api/v1/loose":
                     since = float((query.get("since") or ["0"])[0])
                     return self._send(200, {"tracks": app.jobs.fetched_since(since)})
