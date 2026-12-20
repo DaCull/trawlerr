@@ -407,3 +407,31 @@ def test_library_names_match_whatever_their_capitals(world):
     assert r["purge"][0]["library"] == "Loose Tracks" and "missing_libraries" not in r
     cfg.lifecycle.judge_libraries = ["Loose Tracks", "Muisc"]
     assert lc.decide()["missing_libraries"] == ["Muisc"]
+
+
+def test_libraries_differing_only_in_capitals_need_exact_names(world):
+    from trawlerr.lifecycle import ambiguous, resolve
+
+    assert resolve("Loose tracks", {"Loose Tracks", "Music"}) == "Loose Tracks"
+    assert resolve("music", {"music", "MUSIC"}) == "music"  # exact wins
+    assert resolve("Music", {"music", "MUSIC"}) is None and ambiguous("Music", {"music", "MUSIC"})
+
+    lc, nav, _, cfg = world
+    nav.libraries_[1] = ("Loose Tracks", nav.libraries_[1][1])  # neither spelt as configured
+    nav.libraries_.append(("LOOSE TRACKS", []))  # a second library differing only in capitals
+    lc.sync()
+    r = lc.decide()
+    assert r["ambiguous_libraries"] == ["Loose tracks"] and r["purge"] == []  # judges nothing rather than guess
+    cfg.lifecycle.loose_library = "Loose Tracks"
+    cfg.lifecycle.judge_libraries = ["Loose Tracks"]
+    lc.sync()
+    r = lc.decide()
+    assert "ambiguous_libraries" not in r and "Night Drive" in titles(r["purge"])  # spelt exactly: fine
+
+
+def test_cleanup_says_so_when_the_service_isnt_up(monkeypatch):
+    from trawlerr import cli
+
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit, match="isn't answering at http://127.0.0.1:9"):
+        cli.main(["cleanup", "--url", "http://127.0.0.1:9", "--api-key", "x"])

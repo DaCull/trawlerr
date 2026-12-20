@@ -114,7 +114,10 @@ in a playlist played lately, or played at all: keep; never played in 60 days:
 purge. `trawlerr cleanup --policy` shows what's in effect.
 
 **Libraries**: signals are read from `read_libraries` (all by default) and tracks
-in `judge_libraries` (the loose library by default) are judged. Only loose tracks
+in `judge_libraries` (the loose library by default) are judged. A name matches the
+library spelt exactly so, else the only one differing just in capitals ("Loose
+tracks" finds "Loose Tracks"); if several differ only in capitals ("music" and
+"MUSIC"), spell it exactly: the report flags names that match none or several. Only loose tracks
 (trawlerr's own downloads) can ever be removed; other judged libraries are
 reported only. Loose tracks that can't be matched to a Navidrome song (not scanned
 yet, or two copies with the same tags) are listed as unjudged rather than guessed
