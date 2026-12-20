@@ -185,11 +185,26 @@ def _verdicts(t):
     return "; ".join(f"{u}: {v['rule'] or v['verdict']}" for u, v in t["verdicts"].items()) or "no users"
 
 
-def cmd_cleanup(cfg, args):
+def _service(cfg, args):
+    """The service's URL and headers, once it answers (it may have just started)."""
     from .util import http_json
 
     base = args.url or f"http://127.0.0.1:{cfg.server.port}"
-    headers = {"X-Api-Key": args.api_key or cfg.server.api_key}
+    for attempt in range(15):
+        try:
+            http_json("GET", f"{base}/api/v1/health", retries=0)
+            break
+        except OSError:
+            if attempt == 14:
+                sys.exit(f"trawlerr isn't answering at {base} (just started? see: docker logs trawlerr)")
+            time.sleep(1)
+    return base, {"X-Api-Key": args.api_key or cfg.server.api_key}
+
+
+def cmd_cleanup(cfg, args):
+    from .util import http_json
+
+    base, headers = _service(cfg, args)
     if args.policy:
         print(json.dumps(http_json("GET", f"{base}/api/v1/lifecycle/policy", headers=headers), indent=2))
         return 0
@@ -222,6 +237,9 @@ def cmd_cleanup(cfg, args):
     print(f"signals read {read}; {report['kept']} kept, {report['undecided']} with no verdict")
     if report.get("missing_libraries"):
         print(f"no Navidrome library called {', '.join(report['missing_libraries'])} (check [lifecycle] in the config)")
+    if report.get("ambiguous_libraries"):
+        names = ", ".join(report["ambiguous_libraries"])
+        print(f"several libraries differ from {names} only in capitals: spell it exactly in [lifecycle]")
     if report.get("waiting_for"):
         print(f"reading signals failed for {', '.join(report['waiting_for'])}: nothing is proposed for purging")
     print("to purge (nothing is removed until you say):")
