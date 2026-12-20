@@ -68,6 +68,10 @@ combine = { upgrade = "any", keep = "any", purge = "all" }   # how users' verdic
 # when = { rating_max = 1 }
 # then = "block"
 # [[lifecycle.rules]]
+# name = "rated 2"
+# when = { rating_max = 2 }
+# then = "purge"
+# [[lifecycle.rules]]
 # name = "played 5+ times"
 # when = { plays_min = 5 }
 # then = "upgrade"

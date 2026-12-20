@@ -471,3 +471,17 @@ def test_a_twin_claimed_by_its_fetch_id_leaves_the_other_song(world, tmp_path):
         "/dl/7a.mp3": "s8",
         "/dl/7b.mp3": "s7",
     }
+
+
+def test_two_stars_purge_without_blocking(world):
+    lc, nav, _, _ = world
+    assert Policy().verdict(View(rating=2, plays=9, active_playlists=1), NOW) == ("purge", "rated 2")
+    nav.per_user["me-key"]["s6"] = {"userRating": 2, "playCount": 2}  # played, but rated 2
+    nav.per_user["guest-key"].pop("s6")
+    nav.playlists_["guest-key"] = []
+    lc.sync()
+    r = lc.decide()
+    played = next(t for t in r["purge"] if t["title"] == "Played Once")
+    assert played["verdicts"]["me"] == {"verdict": "purge", "rule": "rated 2"}
+    assert played["decision"]["blocked_for"] == []
+    assert ("me", "played once") not in {(b["user"], b["title"]) for b in lc.blocks()}
