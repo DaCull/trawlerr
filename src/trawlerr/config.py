@@ -100,6 +100,7 @@ class Gate:
     per_day: int = 5  # most albums sent to Lidarr in 24 hours (0 = no cap)
     per_week: int = 25  # most in 7 days (0 = no cap)
     search_timeout_days: int = 14  # give up on an album nothing was found for
+    poll_minutes: int = 5  # how often requests sent to Lidarr are followed (and approved ones sent)
     loose_after_upgrade: str = "propose"  # the loose copy once the album is in: propose / remove / keep
 
 
@@ -169,7 +170,7 @@ def load(path=None):
         raise ValueError(f"gate.hold = {g.hold!r}? (all / others / none)")
     if g.loose_after_upgrade not in ("propose", "remove", "keep"):
         raise ValueError(f"gate.loose_after_upgrade = {g.loose_after_upgrade!r}? (propose / remove / keep)")
-    for k in ("per_day", "per_week", "search_timeout_days"):
+    for k in ("per_day", "per_week", "search_timeout_days", "poll_minutes"):
         if not isinstance(getattr(g, k), int) or getattr(g, k) < 0:
             raise ValueError(f"gate.{k} must be a whole number, 0 or more")
     for (section, key), env in SECRETS_FROM_ENV.items():

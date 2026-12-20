@@ -76,7 +76,10 @@ class Lidarr:
             "monitorNewItems": "none",
             "addOptions": {"monitor": "none", "albumsToMonitor": [releasegroup], "searchForMissingAlbums": False},
         }
-        return self._send("POST", "/artist", artist)
+        added = self._send("POST", "/artist", artist) or {}
+        if added.get("id"):  # list its albums now rather than whenever Lidarr gets to it
+            self._send("POST", "/command", {"name": "RefreshArtist", "artistId": added["id"]})
+        return added
 
     def add_album(self, releasegroup):
         """Add one album to an artist Lidarr has but doesn't list it for (its metadata

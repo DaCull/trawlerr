@@ -13,6 +13,7 @@ from . import __version__
 from .util import HttpError, RateLimiter, bare_title, http_json, norm, split_artists
 
 LOOKUP_INC = "artist-credits+releases+release-groups"
+VARIOUS_ARTISTS = "89ad4ac3-39f7-470e-963a-56509c546377"  # MusicBrainz's special artist
 ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 TYPE_RANK = {"Album": 0, "EP": 1, "Single": 2}
@@ -263,25 +264,35 @@ class MusicBrainz:
     def album_for(self, mbid):
         """The album worth fetching for a recording: its earliest official studio album
         (no compilations, live albums or soundtracks), else an EP, else the release
-        it first appeared on. {"releasegroup", "title", "artist", "artist_mbid",
-        "type"}, or None."""
+        it first appeared on; releases credited to the recording's own artists come
+        before others (a Various Artists compilation MusicBrainz doesn't mark as one).
+        {"releasegroup", "title", "artist", "artist_mbid", "type"}, or None."""
         rec = self._get(f"/ws/2/recording/{mbid}", {"inc": LOOKUP_INC})
         rels = [r for r in (rec or {}).get("releases") or [] if (r.get("release-group") or {}).get("id")]
         if not rels:
             return None
+        own = {c["artist"]["id"] for c in rec.get("artist-credit") or [] if (c.get("artist") or {}).get("id")}
+
+        def credited(r):
+            ids = {c["artist"]["id"] for c in r.get("artist-credit") or [] if (c.get("artist") or {}).get("id")}
+            return VARIOUS_ARTISTS not in ids and bool(ids & own)
 
         def kind(r, primary):
             rg = r.get("release-group") or {}
             return rg.get("primary-type") == primary and not rg.get("secondary-types")
 
         official = [r for r in rels if r.get("status") in (None, "Official")] or rels
-        for primary in ("Album", "EP"):
-            pick = sorted((r for r in official if kind(r, primary)), key=lambda r: r.get("date") or "9999")
-            if pick:
-                best = pick[0]
+        ours = [r for r in official if credited(r)]
+        best = None
+        for pool in (ours, official):
+            for primary in ("Album", "EP"):
+                pick = sorted((r for r in pool if kind(r, primary)), key=lambda r: r.get("date") or "9999")
+                if pick:
+                    best = pick[0]
+                    break
+            if best:
                 break
-        else:
-            best = first_album(rels)
+        best = best or first_album(ours or rels)
         credit = best.get("artist-credit") or rec.get("artist-credit") or []
         artist = next((c.get("artist") or {} for c in credit if c.get("artist")), {})
         rg = best["release-group"]
@@ -290,7 +301,7 @@ class MusicBrainz:
             "title": rg.get("title") or best.get("title", ""),
             "artist": credit_phrase(credit) or artist.get("name", ""),
             "artist_mbid": artist.get("id", ""),
-            "type": rg.get("primary-type") or "",
+            "type": ", ".join([rg.get("primary-type") or "?", *(rg.get("secondary-types") or [])]),
         }
 
     def find(self, artist, title, length_s=None, album=None):

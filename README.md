@@ -142,8 +142,11 @@ another user keeps the file. A block is lifted only by the song that caused it
 ## The tracker gate: album upgrades
 
 Loose tracks the policy marks `upgrade` become album requests: the recording's
-studio album per MusicBrainz (else an EP, else the release it first appeared on),
-one request per album however many tracks or users want it.
+studio album per MusicBrainz (else an EP, else the release it first appeared on;
+releases credited to the track's own artists first, so an unmarked Various Artists
+compilation isn't picked), one request per album however many tracks or users want
+it. The album's type is shown (`Album, Live`, `Album, Compilation`), since a live
+recording's album is a live album.
 
 > **Private trackers.** Album requests go to Lidarr and so to your private trackers,
 > on the tracker account holder's account. Their rules forbid sharing an account,
@@ -154,7 +157,8 @@ one request per album however many tracks or users want it.
 (requests the admin's own signals didn't trigger wait) or `none`. Approved requests
 go to Lidarr within `per_day` (5) and `per_week` (25) albums. An artist Lidarr
 doesn't have is added unmonitored (no new albums, no search) with only that album
-monitored; the album is then searched for. A request is followed until the album
+monitored, and refreshed so Lidarr lists its albums; the album is then searched
+for. Approved requests are sent, and sent ones followed, every `poll_minutes` (5). A request is followed until the album
 is imported, or given up after `search_timeout_days` (14); an album Lidarr already
 has complete counts as `owned`. Without `[lidarr]` settings requests are only
 collected.

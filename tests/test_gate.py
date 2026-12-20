@@ -264,3 +264,66 @@ def test_albums_command_and_api(tmp_path, capsys):
     finally:
         httpd.shutdown()
         app.jobs.shutdown()
+
+
+def test_album_for_prefers_the_artists_own_studio_album():
+    from trawlerr.musicbrainz import VARIOUS_ARTISTS, MusicBrainz
+
+    names = {"ar-1": "Example Band", VARIOUS_ARTISTS: "Various Artists"}
+
+    def rel(rg, title, date, artist, primary="Album", secondary=()):
+        return {
+            "status": "Official",
+            "date": date,
+            "title": title,
+            "artist-credit": [{"name": names[artist], "artist": {"id": artist, "name": names[artist]}}],
+            "release-group": {"id": rg, "title": title, "primary-type": primary, "secondary-types": list(secondary)},
+        }
+
+    recs = {
+        "r1": {
+            "artist-credit": [{"name": "Example Band", "artist": {"id": "ar-1", "name": "Example Band"}}],
+            "releases": [
+                rel("rg-va", "Golden Hits", "1975", VARIOUS_ARTISTS),  # unmarked compilation, earlier
+                rel("rg-single", "Night Drive", "1978", "ar-1", "Single"),
+                rel("rg-own", "First Album", "1979", "ar-1"),
+            ],
+        },
+        "r2": {
+            "artist-credit": [{"name": "Example Band", "artist": {"id": "ar-1", "name": "Example Band"}}],
+            "releases": [rel("rg-live", "Live Somewhere", "2024", "ar-1", "Album", ("Live",))],
+        },
+    }
+    mb = MusicBrainz.__new__(MusicBrainz)
+    mb._get = lambda path, params: recs[path.rsplit("/", 1)[1]]
+    assert mb.album_for("r1") == {
+        "releasegroup": "rg-own",
+        "title": "First Album",
+        "artist": "Example Band",
+        "artist_mbid": "ar-1",
+        "type": "Album",
+    }
+    live = mb.album_for("r2")  # the only album with this recording: shown for what it is
+    assert live["releasegroup"] == "rg-live" and live["type"] == "Album, Live"
+
+
+def test_an_added_artist_is_refreshed_at_once(monkeypatch):
+    from trawlerr import lidarr as mod
+    from trawlerr.config import LidarrCfg
+
+    calls = []
+
+    def fake(method, url, headers=None, body=None, **kw):
+        path = url.split("/api/v1")[1]
+        calls.append((method, path, body))
+        if path.startswith("/artist/lookup"):
+            return [{"artistName": "Other Band"}]
+        if path == "/rootfolder":
+            return [{"path": "/music", "defaultQualityProfileId": 1, "defaultMetadataProfileId": 1}]
+        if path == "/artist":
+            return {"id": 42}
+        return {}
+
+    monkeypatch.setattr(mod, "http_json", fake)
+    Lidarr(LidarrCfg(url="http://lidarr:8686", api_key="k")).add_artist("ar-2", "rg-2")
+    assert calls[-1] == ("POST", "/command", {"name": "RefreshArtist", "artistId": 42})

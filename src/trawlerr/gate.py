@@ -47,6 +47,7 @@ class Gate:
     def __init__(self, cfg, mb, lidarr, db_path, now=time.time):
         self.cfg, self.mb, self.lidarr, self.now = cfg, mb, lidarr, now
         self.lifecycle = None  # set by App
+        self._stop = threading.Event()
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -246,6 +247,24 @@ class Gate:
                 self._save(r)
             except Exception as e:  # noqa: BLE001 - Lidarr briefly unreachable: look again later
                 log.info("checking album request %s in Lidarr failed: %s", r["id"], e)
+
+    def start(self):
+        """Send approved requests and follow sent ones every poll_minutes (Lidarr takes
+        a while to list an added artist's albums), in the background."""
+
+        def loop():
+            while not self._stop.wait(max(self.cfg.gate.poll_minutes, 1) * 60):
+                try:
+                    self.dispatch()
+                    self.poll()
+                except Exception:
+                    log.exception("following album requests failed")
+
+        if self.lidarr:
+            threading.Thread(target=loop, name="gate", daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
 
     def run(self, upgrades):
         """One round, after the signals are read: new requests, sends, progress."""
