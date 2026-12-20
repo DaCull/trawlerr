@@ -25,6 +25,8 @@ class App:
             cfg.acquire.max_parallel,
             review_window_s=cfg.acquire.review_window_s,
             review_window_max_s=cfg.acquire.review_window_max_s,
+            queue_wait_s=cfg.acquire.queue_wait_s,
+            queue_wait_max_s=cfg.acquire.queue_wait_max_s,
             remembered=self.remembered,
             **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
         )

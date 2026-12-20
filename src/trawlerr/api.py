@@ -50,7 +50,7 @@ def make_handler(app):
                         body.get("tracks") or [],
                         body.get("client"),
                         bool(body.get("review")),
-                        {k: body[k] for k in ("review_window", "on_timeout") if k in body},
+                        {k: body[k] for k in ("review_window", "on_timeout", "queue_wait") if k in body},
                     )
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)

@@ -3,7 +3,11 @@
 Unfinished tracks are picked up again after a restart. A track asked for with
 review stops at awaiting_review until the requester decides, or until its review
 window passes (an hour unless the request says otherwise): then, as the request
-asked, it expires, trawlerr's pick is accepted, or the track is skipped."""
+asked, it expires, trawlerr's pick is accepted, or the track is skipped.
+
+When the only file left is held in its uploader's queue, the track is set aside as
+waiting_for_uploader (for the request's queue_wait, 48 hours unless it says), and
+checked every minute until the file arrives, fails, or the wait runs out."""
 
 import json
 import logging
@@ -13,7 +17,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from .acquire import ON_TIMEOUT, REVIEW_WINDOW_S, human_span
+from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span
 
 log = logging.getLogger("trawlerr")
 
@@ -35,7 +39,7 @@ WAITING = "awaiting_review"
 MAX_TRACKS_PER_JOB = 500
 ACTIONS = ("accept", "pick", "another", "retry", "cancel", "reject")
 REQUEST_KEYS = ("artist", "title", "album", "mbid", "isrc", "length")
-SWEEP_S = 60  # how often unanswered reviews past their window are acted on
+SWEEP_S = 60  # how often reviews past their window and downloads set aside are looked at
 
 
 class Conflict(Exception):
@@ -52,6 +56,8 @@ class Jobs:
         *,
         review_window_s=REVIEW_WINDOW_S,
         review_window_max_s=7 * 86400,
+        queue_wait_s=QUEUE_WAIT_S,
+        queue_wait_max_s=7 * 86400,
         remembered=None,
     ):
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
@@ -66,6 +72,7 @@ class Jobs:
         self.acquirer = acquirer
         self.now = now
         self.review_window_s, self.review_window_max_s = review_window_s, review_window_max_s
+        self.queue_wait_s, self.queue_wait_max_s = queue_wait_s, queue_wait_max_s
         self.remembered = remembered
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
         self._stop = threading.Event()
@@ -102,6 +109,17 @@ class Jobs:
                     f"review_window can be at most {self.review_window_max_s} ({human_span(self.review_window_max_s)})"
                 )
             out["review_window"] = w
+        if src.get("queue_wait") is not None:
+            w = src["queue_wait"]
+            if not isinstance(w, int) or isinstance(w, bool) or w < 0:
+                raise ValueError(
+                    "queue_wait must be a whole number of seconds (0: don't wait beyond a couple of minutes)"
+                )
+            if w > self.queue_wait_max_s:
+                raise ValueError(
+                    f"queue_wait can be at most {self.queue_wait_max_s} ({human_span(self.queue_wait_max_s)})"
+                )
+            out["queue_wait"] = w
         if src.get("on_timeout") is not None:
             if src["on_timeout"] not in ON_TIMEOUT:
                 raise ValueError(f"on_timeout must be one of {', '.join(ON_TIMEOUT)}")
@@ -112,7 +130,7 @@ class Jobs:
         return ctx.get("review_window") or self.review_window_s
 
     def submit(self, tracks, client=None, review=False, settings=None):
-        """settings: the request's own review_window and on_timeout, if any."""
+        """settings: the request's own review_window, on_timeout and queue_wait, if any."""
         if not tracks:
             raise ValueError("no tracks given")
         if len(tracks) > MAX_TRACKS_PER_JOB:
@@ -129,7 +147,7 @@ class Jobs:
         ids = []
         for pos, t in enumerate(tracks):
             req = {k: t.get(k) for k in REQUEST_KEYS if t.get(k) is not None}
-            ctx = {"review": bool(t.get("review", review)), **per_track[pos]}
+            ctx = {"review": bool(t.get("review", review)), "queue_wait": self.queue_wait_s, **per_track[pos]}
             cur = self._exec(
                 "INSERT INTO items (job_id, position, request, state, updated, ctx) VALUES (?, ?, ?, 'queued', ?, ?)",
                 (job_id, pos, json.dumps(req), now, json.dumps(ctx)),
@@ -158,9 +176,11 @@ class Jobs:
         try:
             result = self.acquirer.acquire(req, progress, ctx)
             state, payload = result.state, result.as_dict()
-            proposal = payload.pop("proposal", None)
+            proposal, parked = payload.pop("proposal", None), payload.pop("parked", None)
             if state == WAITING:
                 ctx["proposal"] = proposal
+            if state == PARKED:
+                ctx["parked"] = parked
             if state == "fetched" and self.remembered is not None and req.get("artist") and req.get("title"):
                 self.remembered.remember(req["artist"], req["title"], payload.get("path"), self.now())
         except Exception as e:
@@ -184,6 +204,11 @@ class Jobs:
         state, ctx = self._state(row), json.loads(row["ctx"] or "{}")
         req = json.loads(row["request"])
 
+        if state == PARKED and action in ("cancel", "retry"):  # stop waiting for the uploader
+            self.acquirer.cancel_parked(ctx.pop("parked"))
+            if action == "cancel":
+                self._update(row, state, "cancelled", ctx, result={"state": "cancelled", "reason": "cancelled"})
+                return
         if action in ("accept", "pick", "another", "cancel"):
             if state == "expired":
                 self._set_expired(row)
@@ -254,7 +279,7 @@ class Jobs:
     def sweep(self):
         """Act on unanswered reviews past their window, as each request asked:
         expire, accept trawlerr's pick, or skip the track. Returns how many."""
-        acted = 0
+        acted = self._sweep_parked()
         for row in self._query("SELECT * FROM items WHERE state = ?", (WAITING,)):
             ctx = json.loads(row["ctx"] or "{}")
             proposal = ctx.get("proposal") or {}
@@ -278,15 +303,45 @@ class Jobs:
                 pass  # answered meanwhile
         return acted
 
+    def _sweep_parked(self):
+        """Downloads set aside in an uploader's queue: carry on with any that arrived,
+        end those that failed or ran out of time. Returns how many moved on."""
+        moved = 0
+        for row in self._query("SELECT * FROM items WHERE state = ?", (PARKED,)):
+            ctx = json.loads(row["ctx"] or "{}")
+            parked = ctx.get("parked") or {}
+            try:
+                how, detail = self.acquirer.poll_parked(parked)
+            except Exception as e:  # noqa: BLE001 - slskd briefly unreachable: look again later
+                log.info("checking a queued download failed: %s", e)
+                continue
+            try:
+                if how == "done":
+                    self._update(row, PARKED, "queued", ctx, progress="arrived; registering")
+                    self.pool.submit(self._work, row["id"])
+                elif how == "failed":
+                    ctx.pop("parked", None)
+                    result = self.acquirer.parked_failed(parked, detail).as_dict()
+                    result.pop("proposal", None), result.pop("parked", None)
+                    self._update(row, PARKED, "not_found", ctx, result=result)
+                else:
+                    if detail != row["progress"]:
+                        self._update(row, PARKED, PARKED, ctx, progress=detail)
+                    continue
+                moved += 1
+            except Conflict:
+                pass  # cancelled meanwhile
+        return moved
+
     def start_sweeper(self, every=SWEEP_S):
         def loop():
             while not self._stop.wait(every):
                 try:
                     self.sweep()
                 except Exception:
-                    log.exception("review sweep failed")
+                    log.exception("sweep failed")
 
-        threading.Thread(target=loop, name="review-sweep", daemon=True).start()
+        threading.Thread(target=loop, name="sweep", daemon=True).start()
 
     # -- reading -------------------------------------------------------------
     def _state(self, r):
@@ -315,6 +370,8 @@ class Jobs:
             out["reason"] = f"the review wasn't answered within {human_span(self._window(ctx))}"
         if state == WAITING:
             out["review"] = review_view(ctx["proposal"], self._window(ctx), ctx.get("on_timeout", "expire"))
+        if state == PARKED and ctx.get("parked"):
+            out["waiting_until"] = ctx["parked"]["until"]
         return out
 
     def get(self, job_id):
@@ -325,13 +382,16 @@ class Jobs:
         tracks = [self._item(r) for r in items]
         done = sum(1 for t in tracks if t["state"] in FINAL)
         waiting = [t["n"] for t in tracks if t["state"] == WAITING]
+        parked = [t["n"] for t in tracks if t["state"] == PARKED]
         return {
             "id": job_id,
             "created": jobs[0]["created"],
             "client": jobs[0]["client"],
             "done": done == len(tracks),
             "needs_review": waiting,
-            "settled": done + len(waiting) == len(tracks),  # nothing left for trawlerr to do
+            "waiting_for_uploader": parked,
+            # nothing for trawlerr to do now: the rest waits on the requester or uploaders
+            "settled": done + len(waiting) + len(parked) == len(tracks),
             "progress": f"{done}/{len(tracks)}",
             "tracks": tracks,
         }

@@ -905,3 +905,67 @@ def test_earlier_downloads_are_remembered_on_upgrade(tmp_path):
     Jobs(db, None, remembered=rem).shutdown()
     assert rem.lookup("Example Band", "Night Drive (Single Version)") == ["/dl/a.mp3"]
     assert rem.lookup("Example Band", "Other") == []
+
+
+def _park(base, clock, wait=3600):
+    """A reviewed track whose only file (picked) stays queued by its uploader."""
+    body = {"review": True, "queue_wait": wait, "tracks": [{"artist": "Scott Joplin", "title": "Maple Leaf Rag"}]}
+    _, job = call(base, "POST", "/api/v1/requests", body=body)
+    wait_settled(base, job["id"])
+    call(base, "POST", f"/api/v1/requests/{job['id']}/tracks/0", body={"action": "pick", "candidate": 0})
+    for _ in range(200):
+        st = call(base, "GET", f"/api/v1/requests/{job['id']}")[1]
+        if st["tracks"][0]["state"] == "waiting_for_uploader":
+            return job["id"], st
+        time.sleep(0.02)
+    raise AssertionError(f"never set aside: {st}")
+
+
+def test_last_file_waits_in_the_uploaders_queue_and_arrives(tmp_path, musefs_bin):
+    clock = [1_000_000.0]
+    base, _, s_state, stop = review_service(tmp_path, musefs_bin, clock)
+    app = s_state["app"]
+    try:
+        for bad in (-1, 8 * 86400, "2d"):
+            body = {"queue_wait": bad, "tracks": [{"artist": "Scott Joplin", "title": "Maple Leaf Rag"}]}
+            assert call(base, "POST", "/api/v1/requests", body=body)[0] == 400
+
+        job, st = _park(base, clock)
+        (t,) = st["tracks"]
+        assert st["settled"] and not st["done"] and st["waiting_for_uploader"] == [0]
+        assert t["waiting_until"] == clock[0] + 3600 and t["source"]["user"] == "stuck-user"
+        assert not any("stuck-user" in c for c in s_state["cancelled"])  # left in their queue
+        assert app.jobs.sweep() == 0
+        assert call(base, "GET", f"/api/v1/requests/{job}")[1]["tracks"][0]["progress"] == "queued by stuck-user"
+
+        # the uploader gets to it
+        fn = "Music\\Scott Joplin\\Classic Rags\\08 - Maple Leaf Rag.flac"
+        make_flac(os.path.join(str(tmp_path / "soulseek"), "Classic Rags", "08 - Maple Leaf Rag.flac"))
+        s_state["transfers"][("stuck-user", fn)]["state"] = "Completed, Succeeded"
+        assert app.jobs.sweep() == 1
+        (t,) = wait_settled(base, job)["tracks"]
+        assert t["state"] == "fetched" and t["source"]["user"] == "stuck-user" and t["navidrome_id"]
+    finally:
+        stop()
+
+
+def test_waiting_for_an_uploader_runs_out_or_is_cancelled(tmp_path, musefs_bin):
+    clock = [1_000_000.0]
+    base, _, s_state, stop = review_service(tmp_path, musefs_bin, clock)
+    app = s_state["app"]
+    try:
+        job, _ = _park(base, clock, wait=7200)
+        clock[0] += 7201
+        assert app.jobs.sweep() == 1
+        (t,) = call(base, "GET", f"/api/v1/requests/{job}")[1]["tracks"]
+        assert t["state"] == "not_found" and "stuck-user: still queued, remotely after 2 hours" in t["reason"]
+        assert any("stuck-user" in c for c in s_state["cancelled"])
+
+        s_state["cancelled"].clear()
+        job2, _ = _park(base, clock)
+        assert call(base, "POST", f"/api/v1/requests/{job2}/tracks/0", body={"action": "cancel"})[0] == 202
+        (t,) = call(base, "GET", f"/api/v1/requests/{job2}")[1]["tracks"]
+        assert t["state"] == "cancelled" and any("stuck-user" in c for c in s_state["cancelled"])
+        assert app.jobs.sweep() == 0
+    finally:
+        stop()

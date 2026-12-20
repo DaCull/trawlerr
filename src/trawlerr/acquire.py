@@ -17,6 +17,8 @@ log = logging.getLogger("trawlerr")
 
 QUEUED_STATES = ("Requested", "Queued", "Initializing")
 REVIEW_WINDOW_S = 3600  # default wait for a review answer (config: acquire.review_window_s)
+QUEUE_WAIT_S = 48 * 3600  # default wait in the last uploader's queue (config: acquire.queue_wait_s)
+PARKED = "waiting_for_uploader"  # set aside in an uploader's queue; checked every minute
 ON_TIMEOUT = ("expire", "accept", "skip")  # what an unanswered review turns into
 
 
@@ -35,7 +37,7 @@ STALE_S = 900  # an accepted list older than this is searched again before downl
 
 @dataclass
 class Result:
-    state: str  # in_library | fetched | not_found | failed | awaiting_review | expired
+    state: str  # in_library | fetched | not_found | failed | awaiting_review | expired | waiting_for_uploader
     reason: str = ""
     navidrome_id: str | None = None
     path: str | None = None
@@ -43,6 +45,7 @@ class Result:
     source: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)  # seconds per step, rounded
     proposal: dict | None = None  # awaiting_review: what to show the requester
+    parked: dict | None = None  # waiting_for_uploader: the download to come back for
 
     def as_dict(self):
         return asdict(self)
@@ -141,6 +144,8 @@ class Acquirer:
             result = Result("expired", f"the review wasn't answered within {human_span(window)}")
         elif decision:
             result = self._decide(decision, proposal, artist, title, progress, timings, ctx)
+        elif ctx.get("parked"):  # the uploader finished sending it
+            result = self._finish_parked(ctx.pop("parked"), progress, timings)
         else:
             result = self._acquire_timed(req, artist, title, progress, timings, ctx)
         result.timings = {**timings, "total": round(self.clock() - began, 1)}
@@ -215,7 +220,7 @@ class Acquirer:
                 return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
             if ctx.get("review"):
                 return self._propose(rec, artist, title, cands, timings)
-            return self._fetch(rec, cands, progress, timings)
+            return self._fetch(rec, cands, progress, timings, ctx)
 
     def _other_recordings(self, rec, title, timings, limit=2):
         """Up to `limit` more recordings worth a try: same title, not another version
@@ -296,8 +301,8 @@ class Acquirer:
                 pool = [matcher.Candidate(**c) for c in proposal["candidates"]]
                 if not 0 <= n < len(pool):
                     raise ValueError(f"no candidate {n}")
-                result = self._fetch(rec, [pool[n]], progress, timings)
-                if result.state == "fetched":
+                result = self._fetch(rec, [pool[n]], progress, timings, ctx)
+                if result.state in ("fetched", PARKED):
                     return result
                 return fresh(f"that file couldn't be fetched ({result.reason}); fresh search results")
             # accept: fetch the best, falling back down the list; a list older than a
@@ -306,7 +311,7 @@ class Acquirer:
                 cands = self._search(rec, artist, title, progress, timings, None, rejected) or cands
             if not cands:
                 return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
-            return self._fetch(rec, cands, progress, timings)
+            return self._fetch(rec, cands, progress, timings, ctx)
 
     def reject(self, path, source, ctx):
         """The requester heard a fetched track and says it's wrong: forget and delete it,
@@ -330,51 +335,129 @@ class Acquirer:
             return Result("in_library", f"matched by {owned.how}", song, owned.path, info_of(rec))
         return None
 
-    def _fetch(self, rec, cands, progress, timings):
+    def _fetch(self, rec, cands, progress, timings, ctx=None):
         deadline = self.clock() + self.cfg.track_timeout_s
+        queue_wait = (ctx or {}).get("queue_wait", 0)
         tried, failures = 0, []
-        for cand in cands:
+        for i, cand in enumerate(cands):
             if self.clock() >= deadline:
                 break
             tried += 1
+            # the last file left may wait in its uploader's queue for as long as the
+            # requester said, set aside so it doesn't hold up other tracks
+            may_park = i == len(cands) - 1 and queue_wait > self.cfg.start_timeout_s
             progress(f"trying {cand.label} from {cand.username}")
             with self._timed(timings, "download"):
-                path, why = self._download(cand, deadline)
+                path, why = self._download(cand, deadline, may_park)
+            if why == PARKED:
+                until = self.now() + queue_wait
+                progress(f"queued by {cand.username}; waiting up to {human_span(queue_wait)}")
+                return Result(
+                    PARKED,
+                    f"queued by {cand.username}; waiting up to {human_span(queue_wait)}",
+                    recording=info_of(rec),
+                    source={"user": cand.username, "file": cand.filename, "format": cand.label},
+                    parked={
+                        "rec": asdict(rec),
+                        "cand": asdict(cand),
+                        "since": self.now(),
+                        "until": until,
+                        "window": queue_wait,
+                        "failures": failures,
+                        "tried": tried,
+                        "of": len(cands),
+                    },
+                )
             if not path:
                 failures.append(f"{cand.username}: {why}")
                 continue
-            progress("downloaded; registering")
-            stored = {}  # the title and artist the store ends up with, to find the song by
-
-            def tags_for(own, stored=stored):
-                pairs = rec.tags() if rec.mbid else unidentified_tags(rec, own)
-                given = dict(pairs)
-                stored["title"] = given.get("title") or (own.get("title") or [rec.title])[0]
-                stored["artist"] = given.get("artist") or " & ".join(own.get("artist") or []) or rec.artist
-                return pairs
-
-            try:
-                with self._timed(timings, "register"):
-                    self.library.register(path, tags_for)
-            except RuntimeError as e:  # musefs couldn't read it: a broken or fake file
-                log.warning("unusable download from %s: %s", cand.username, e)
-                failures.append(f"{cand.username}: the file isn't readable audio (deleted)")
-                self._discard(path)
-                continue
-            with self._timed(timings, "scan"):
-                song = self._scan_and_find(rec, stored.get("title"), stored.get("artist"))
-            return Result(
-                "fetched",
-                "",
-                song,
-                path,
-                info_of(rec),
-                {"user": cand.username, "file": cand.filename, "format": cand.label},
-            )
+            result = self._finish(rec, cand, path, progress, timings)
+            if result:
+                return result
+            failures.append(f"{cand.username}: the file isn't readable audio (deleted)")
         why = "timed out" if self.clock() >= deadline else "every candidate failed"
+        return self._failed(rec, why, tried, len(cands), failures)
+
+    def _failed(self, rec, why, tried, of, failures):
         detail = "; ".join(failures[:5]) + (" ..." if len(failures) > 5 else "")
         detail = f" ({detail})" if detail else ""
-        return Result("not_found", f"{why} after {tried} of {len(cands)} candidates{detail}", recording=info_of(rec))
+        return Result("not_found", f"{why} after {tried} of {of} candidates{detail}", recording=info_of(rec))
+
+    def _finish(self, rec, cand, path, progress, timings):
+        """Register a downloaded file and find it in Navidrome; None if it's unusable
+        (it's deleted)."""
+        progress("downloaded; registering")
+        stored = {}  # the title and artist the store ends up with, to find the song by
+
+        def tags_for(own, stored=stored):
+            pairs = rec.tags() if rec.mbid else unidentified_tags(rec, own)
+            given = dict(pairs)
+            stored["title"] = given.get("title") or (own.get("title") or [rec.title])[0]
+            stored["artist"] = given.get("artist") or " & ".join(own.get("artist") or []) or rec.artist
+            return pairs
+
+        try:
+            with self._timed(timings, "register"):
+                self.library.register(path, tags_for)
+        except RuntimeError as e:  # musefs couldn't read it: a broken or fake file
+            log.warning("unusable download from %s: %s", cand.username, e)
+            self._discard(path)
+            return None
+        with self._timed(timings, "scan"):
+            song = self._scan_and_find(rec, stored.get("title"), stored.get("artist"))
+        return Result(
+            "fetched",
+            "",
+            song,
+            path,
+            info_of(rec),
+            {"user": cand.username, "file": cand.filename, "format": cand.label},
+        )
+
+    # -- waiting in an uploader's queue -------------------------------------------
+    def poll_parked(self, parked):
+        """Check on a download set aside in an uploader's queue: ("wait", progress),
+        ("done", None) when the file has arrived, or ("failed", reason)."""
+        cand = matcher.Candidate(**parked["cand"])
+        t = self.slskd.transfer(cand.username, cand.filename)
+        if t is None:  # slskd forgot it (restarted, or cleared): queue it again
+            try:
+                self.slskd.enqueue(cand.username, cand.filename, cand.size)
+            except HttpError as e:
+                return "failed", f"slskd lost the download and couldn't queue it again ({e.status})"
+            return "wait", f"queued again with {cand.username}"
+        state = t.get("state", "")
+        if state.startswith("Completed"):
+            return ("done", None) if "Succeeded" in state else ("failed", state.lower())
+        if self.now() > parked["until"]:
+            self.slskd.cancel(cand.username, t.get("id"))
+            return "failed", f"still {state.lower()} after {human_span(parked['window'])}"
+        place = t.get("placeInQueue")
+        if any(state.startswith(q) for q in QUEUED_STATES):
+            return "wait", f"queued by {cand.username}" + (f", place {place} in their queue" if place else "")
+        pct = t.get("percentComplete")
+        return "wait", f"downloading from {cand.username}" + (f", {pct:.0f}%" if pct else "")
+
+    def cancel_parked(self, parked):
+        cand = matcher.Candidate(**parked["cand"])
+        t = self.slskd.transfer(cand.username, cand.filename)
+        if t:
+            self.slskd.cancel(cand.username, t.get("id"))
+
+    def parked_failed(self, parked, why):
+        rec = Recording(**parked["rec"])
+        failures = [*parked.get("failures", []), f"{parked['cand']['username']}: {why}"]
+        return self._failed(rec, "every candidate failed", parked.get("tried", 1), parked.get("of", 1), failures)
+
+    def _finish_parked(self, parked, progress, timings):
+        rec, cand = Recording(**parked["rec"]), matcher.Candidate(**parked["cand"])
+        with self._lock_for(key_of(rec)):
+            path = self.slskd.local_path(cand.filename, cand.size or None)
+            if not path:
+                return self.parked_failed(parked, "finished, but the file isn't in the downloads folder")
+            return self._finish(rec, cand, path, progress, timings) or self.parked_failed(
+                parked, "the file isn't readable audio (deleted)"
+            )
 
     # -- steps -------------------------------------------------------------
     def _search(self, rec, artist, title, progress, timings=None, early=None, rejected=frozenset(), memo=None):
@@ -442,8 +525,9 @@ class Acquirer:
                 return cands
         return []
 
-    def _download(self, cand, deadline):
-        """Download one candidate: (local path, None) on success, else (None, why)."""
+    def _download(self, cand, deadline, may_park=False):
+        """Download one candidate: (local path, None) on success, else (None, why).
+        With may_park, a file still queued by its uploader is left queued: (None, PARKED)."""
         for attempt in range(3):
             try:
                 self.slskd.enqueue(cand.username, cand.filename, cand.size)
@@ -475,6 +559,8 @@ class Acquirer:
             now = self.clock()
             if any(state.startswith(q) for q in QUEUED_STATES):
                 if now - started > self.cfg.start_timeout_s:
+                    if may_park:
+                        return None, PARKED
                     self.slskd.cancel(cand.username, t.get("id"))
                     return None, f"still {state.lower()} after {self.cfg.start_timeout_s}s"
                 continue
