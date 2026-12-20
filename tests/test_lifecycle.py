@@ -156,11 +156,10 @@ def test_default_policy_with_two_users(world):
     assert blocked == {"Night Drive": ["me"], "Day Drive": ["me"], "Renamed": ["guest"]}
     # in a playlist played lately (kept); played (kept); new (no verdict yet)
     assert r["kept"] == 2 and r["undecided"] == 1
-    assert {t["path"]: t["why"] for t in r["unjudged"]} == {
-        "/dl/7a.mp3": "two copies with the same tags",
-        "/dl/7b.mp3": "two copies with the same tags",
-        "/dl/10.mp3": "not in Navidrome (yet)",
-    }
+    assert {t["path"]: t["why"] for t in r["unjudged"]} == {"/dl/10.mp3": "not in Navidrome (yet)"}
+    # two copies with the same tags, nobody's touched either: one can go
+    dups = {t["path"]: t["duplicate"] for t in r["duplicates"]}
+    assert dups == {"/dl/7a.mp3": "kept", "/dl/7b.mp3": "removable"}
     # the main library isn't judged unless asked
     assert all(t["library"] == "Loose tracks" for t in r["purge"] + r["upgrade"])
 
@@ -375,7 +374,10 @@ def test_api_and_cli(tmp_path, world, capsys):
             "worth the whole album (not acted on yet):\n  Example Band - Day Drive: me: rated 1; guest: starred" in out
         )
         assert "Example Band - Night Drive: for me" in out
-        assert "4 tracks couldn't be judged" in out  # no fetch record for the renamed one here
+        assert "2 tracks couldn't be judged" in out  # no fetch record for the renamed one here
+        assert (
+            f"duplicate copies (the oldest file of each stays):\n  {track_id('/dl/7b.mp3')}  Example Band - Twin" in out
+        )
 
         cli.main(["cleanup", "--policy", *common])
         policy = json.loads(capsys.readouterr().out)
@@ -435,3 +437,37 @@ def test_cleanup_says_so_when_the_service_isnt_up(monkeypatch):
     monkeypatch.setattr(cli.time, "sleep", lambda s: None)
     with pytest.raises(SystemExit, match="isn't answering at http://127.0.0.1:9"):
         cli.main(["cleanup", "--url", "http://127.0.0.1:9", "--api-key", "x"])
+
+
+def test_duplicate_copies(world):
+    lc, _, lib, _ = world
+    lc.sync()
+    twin = track_id("/dl/7b.mp3")
+    out = lc.remove([twin, track_id("/dl/7a.mp3")])  # the kept copy can't be removed
+    assert (
+        [t["path"] for t in out["removed"]] == ["/dl/7b.mp3"]
+        and lib.unregistered == ["/dl/7b.mp3"]
+        and list(out["refused"]) == [track_id("/dl/7a.mp3")]
+    )
+    assert lc.removed()[0]["reason"] == "duplicate of /dl/7a.mp3"
+
+
+def test_duplicates_someone_played_are_left_to_you(world):
+    lc, nav, _, _ = world
+    nav.per_user["me-key"]["s8"] = {"playCount": 1}
+    lc.sync()
+    (extra,) = [t for t in lc.decide()["duplicates"] if t["duplicate"] != "kept"]
+    assert extra["duplicate"] == "check by hand" and "can't be told" in extra["why"]
+    assert lc.remove([extra["id"]])["refused"]
+
+
+def test_a_twin_claimed_by_its_fetch_id_leaves_the_other_song(world, tmp_path):
+    _, nav, lib, cfg = world
+    lc = Lifecycle(cfg, nav, lib, FakeJobs({"/dl/7a.mp3": "s8"}), str(tmp_path / "j.db"), now=lambda: NOW)
+    lc.sync()
+    r = lc.decide()
+    assert r["duplicates"] == []  # 7a is s8 (noted when fetched), so 7b is s7
+    assert {t["path"]: t["navidrome_id"] for t in lc.judged() if t["title"] == "Twin"} == {
+        "/dl/7a.mp3": "s8",
+        "/dl/7b.mp3": "s7",
+    }

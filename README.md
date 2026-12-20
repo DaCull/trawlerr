@@ -119,9 +119,13 @@ library spelt exactly so, else the only one differing just in capitals ("Loose
 tracks" finds "Loose Tracks"); if several differ only in capitals ("music" and
 "MUSIC"), spell it exactly: the report flags names that match none or several. Only loose tracks
 (trawlerr's own downloads) can ever be removed; other judged libraries are
-reported only. Loose tracks that can't be matched to a Navidrome song (not scanned
-yet, or two copies with the same tags) are listed as unjudged rather than guessed
-at.
+reported only. Loose tracks not in Navidrome yet are listed as unjudged.
+
+**Duplicates**: copies of one song with the same tags can't be told apart in
+Navidrome (unless trawlerr noted one copy's song ID when it fetched it, which
+settles both). When none of their songs has any plays, rating, star or playlist
+entry, it doesn't matter which file goes, so all but the oldest are proposed for
+removal; otherwise they're listed for you to sort out by hand.
 
 **Acting**: nothing is removed until you name tracks from the report by ID, and
 only tracks it currently proposes purging; removing takes the track out of the
@@ -152,10 +156,10 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/loose?since=<unix time>` | Tracks fetched since then. |
 | `GET /api/v1/lifecycle/signals` | Each user's last signals read (`syncs`, with the libraries they see), and every judged track with its Navidrome song. |
 | `POST /api/v1/lifecycle/sync` | Read signals from Navidrome now. |
-| `GET /api/v1/lifecycle/cleanup` | The report: `purge`, `upgrade` and `blocked` (each track with every user's `verdicts` and the rule behind them, and the combined `decision`), `unjudged`, and counts `kept` and `undecided`. |
+| `GET /api/v1/lifecycle/cleanup` | The report: `purge`, `upgrade` and `blocked` (each track with every user's `verdicts` and the rule behind them, and the combined `decision`), `duplicates` (`kept`, `removable` or `check by hand`), `unjudged`, and counts `kept` and `undecided`. |
 | `GET /api/v1/lifecycle/policy` | The rules, combining and libraries in effect, and the condition vocabulary. |
 | `GET /api/v1/lifecycle/blocks?user=` | The block list (per user). |
-| `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging; returns `removed` and `refused`. |
+| `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging or are removable duplicates; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 
 ## Command line
