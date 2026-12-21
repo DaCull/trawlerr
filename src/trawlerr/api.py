@@ -7,7 +7,7 @@ import re
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, status, web
+from . import __version__, overrides, status, web
 from .jobs import Conflict
 from .keys import may_act_for
 from .lifecycle import track_id
@@ -195,7 +195,8 @@ def make_handler(app):
                     return self._send(200, app.keys.get(m.group(1)))
                 if method == "GET" and path == "/api/v1/settings":
                     ov = app.overrides
-                    return self._send(200, {"settings": ov.view(), "problems": ov.problems})
+                    form = overrides.rules_form()
+                    return self._send(200, {"settings": ov.view(), "problems": ov.problems, "rules_form": form})
                 if method == "POST" and path == "/api/v1/settings":
                     if not web.is_admin(how):
                         return self._send(403, {"error": "only an admin can change settings"})

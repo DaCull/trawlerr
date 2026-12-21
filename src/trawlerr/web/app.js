@@ -694,11 +694,72 @@ function fileText(row) {
   if (row.kind === "bool") return v ? "on" : "off";
   if (row.kind === "list") return v.length ? v.join(", ") : "(none)";
   if (row.kind === "user") return v || "(the first user)";
+  if (row.kind === "rules") return `${v.length} rule${v.length === 1 ? "" : "s"}`;
   return String(v);
 }
 
+// The rules matrix, editable: a row per rule, a column per condition in use.
+function rulesEditor(row, rf, onChange) {
+  const state = JSON.parse(JSON.stringify(row.value));
+  const order = Object.keys(rf.conditions);
+  const extra = new Set();
+  const wrap = h("div", { class: "rules-edit" });
+  const columns = () => order.filter((c) => extra.has(c) || state.some((r) => c in r.when));
+  const changed = () => { onChange(); };
+  const redraw = () => { draw(); changed(); };
+  function cell(rule, c) {
+    const type = rf.conditions[c].type, has = c in rule.when, label = `${COND_LABEL[c] || c}`;
+    let el;
+    if (type === "bool") {
+      el = h("select", { class: "in tiny", "aria-label": label }, [["", "·"], ["true", "yes"], ["false", "no"]].map(([v, t]) => h("option", { value: v, selected: has && String(rule.when[c]) === v }, t)));
+      el.addEventListener("change", () => { if (el.value === "") delete rule.when[c]; else rule.when[c] = el.value === "true"; changed(); });
+    } else if (type === "int") {
+      el = h("input", { class: "in tiny", type: "number", min: "0", step: "1", value: has ? String(rule.when[c]) : "", placeholder: "·", "aria-label": label });
+      el.addEventListener("input", () => { const n = Number.parseInt(el.value, 10); if (el.value === "" || Number.isNaN(n)) delete rule.when[c]; else rule.when[c] = n; changed(); });
+    } else {
+      el = h("select", { class: "in tiny long", "aria-label": label }, ["", ...rf.playlist].map((v) => h("option", { value: v, selected: has && rule.when[c] === v }, v || "·")));
+      el.addEventListener("change", () => { if (el.value === "") delete rule.when[c]; else rule.when[c] = el.value; changed(); });
+    }
+    return h("td", {}, el);
+  }
+  function draw() {
+    const cols = columns();
+    const rows = state.map((rule, i) => {
+      const name = h("input", { class: "in", value: rule.name || "", placeholder: Object.entries(rule.when).map(([k, v]) => `${k}=${v}`).join(", ") || "always", "aria-label": `Rule ${i + 1} name` });
+      name.addEventListener("input", () => { rule.name = name.value; changed(); });
+      const then = h("select", { class: "in", "aria-label": `Rule ${i + 1} verdict` }, rf.verdicts.map((v) => h("option", { value: v, selected: v === rule.then }, v)));
+      then.addEventListener("change", () => { rule.then = then.value; changed(); });
+      const move = (d) => { const j = i + d; if (j < 0 || j >= state.length) return; [state[i], state[j]] = [state[j], state[i]]; redraw(); };
+      return h("tr", {},
+        h("td", { class: "dim" }, String(i + 1)),
+        h("td", {}, name),
+        cols.map((c) => cell(rule, c)),
+        h("td", {}, then),
+        h("td", { class: "rowbtns nowrap" },
+          h("button", { class: "btn small", type: "button", title: "Move up", "aria-label": `Move rule ${i + 1} up`, disabled: i === 0, onclick: () => move(-1) }, "↑"),
+          h("button", { class: "btn small", type: "button", title: "Move down", "aria-label": `Move rule ${i + 1} down`, disabled: i === state.length - 1, onclick: () => move(1) }, "↓"),
+          h("button", { class: "btn small danger", type: "button", title: "Remove", "aria-label": `Remove rule ${i + 1}`, disabled: state.length === 1, onclick: () => { state.splice(i, 1); redraw(); } }, "✕")));
+    });
+    const unused = order.filter((c) => !cols.includes(c));
+    const addCond = h("select", { class: "in", "aria-label": "Add a condition column" },
+      h("option", { value: "" }, "+ Add a condition…"), unused.map((c) => h("option", { value: c }, `${COND_LABEL[c] || c}: ${rf.conditions[c].means}`)));
+    addCond.addEventListener("change", () => { if (addCond.value) { extra.add(addCond.value); draw(); } });
+    wrap.replaceChildren(
+      h("div", { class: "box scroll" }, h("table", { class: "t matrix edit" },
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "#"), h("th", { scope: "col" }, "Rule"),
+          cols.map((c) => h("th", { scope: "col", title: rf.conditions[c].means }, COND_LABEL[c] || c)), h("th", { scope: "col" }, "Then"), h("th", { scope: "col" }))),
+        h("tbody", {}, rows))),
+      h("div", { class: "rules-tools" },
+        h("button", { class: "btn", type: "button", onclick: () => { state.push({ name: "", when: {}, then: "none" }); redraw(); } }, "+ Add rule"),
+        unused.length ? addCond : null,
+        h("span", { class: "dim" }, "First match wins. An empty cell (·) means the rule doesn't look at it.")));
+  }
+  draw();
+  return { el: wrap, read: () => state };
+}
+
 // One form of changeable settings. `rows` from GET /api/v1/settings; `meta[key]` = {label, help}.
-function settingsForm(rows, meta, users) {
+function settingsForm(rows, meta, users, rf) {
   const fields = [];
   const id = `settings-${rows[0]?.section || "x"}`;
   const save = h("button", { class: "btn primary", type: "submit", form: id, disabled: true }, "Save Changes");
@@ -721,6 +782,10 @@ function settingsForm(rows, meta, users) {
     } else if (row.kind === "list") {
       control = h("input", { class: "in", value: row.value.join(", "), placeholder: row.key === "read_libraries" ? "all libraries" : "" });
       read = () => control.value.split(",").map((x) => x.trim()).filter(Boolean);
+    } else if (row.kind === "rules") {
+      const ed = rulesEditor(row, rf, () => refresh());
+      control = ed.el;
+      read = ed.read;
     } else if (row.kind === "combine") {
       const sel = {};
       control = h("div", { class: "combine" }, Object.entries(row.value).map(([verdict, how]) => {
@@ -740,7 +805,7 @@ function settingsForm(rows, meta, users) {
       render();
     } }, "Reset to file") : null;
     fields.push({ row, read, err, label: m.label });
-    form.append(h("div", { class: "setting" },
+    form.append(h("div", { class: row.kind === "rules" ? "setting wide" : "setting" },
       h("div", { class: "what" }, h("label", {}, m.label), m.help ? h("p", { class: "note" }, m.help) : null),
       h("div", { class: "how" }, control, err,
         h("div", { class: "src" }, badge, row.source !== "file" ? h("span", { class: "dim" }, `File: ${fileText(row)}`) : null, reset))));
@@ -763,8 +828,8 @@ function settingsForm(rows, meta, users) {
 }
 
 async function editable(section) {
-  const [{ settings: rows, problems }, s] = await Promise.all([api("/api/v1/settings"), settings()]);
-  return { rows: rows.filter((r) => r.section === section), problems, s, users: (s.users || []).map((u) => u.name) };
+  const [{ settings: rows, problems, rules_form: rf }, s] = await Promise.all([api("/api/v1/settings"), settings()]);
+  return { rows: rows.filter((r) => r.section === section), problems, s, rf, users: (s.users || []).map((u) => u.name) };
 }
 const EDIT_NOTE = () => h("p", { class: "note" }, "Changes are kept by trawlerr, over trawlerr.toml, and take effect at once. Reset to file goes back to the file's value. Connections and keys are set in the file.");
 function problemBanner(problems) {
@@ -777,20 +842,18 @@ const LIFECYCLE_META = {
   read_libraries: { label: "Libraries signals are read from", help: "Names, separated by commas. Empty: all of them." },
   judge_libraries: { label: "Libraries judged and reported", help: "Only loose tracks are ever removed." },
   combine: { label: "With several users", help: "When a verdict holds for the track as a whole." },
+  rules: { label: "Rules", help: "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. Users with rules of their own in trawlerr.toml keep those." },
 };
 async function pageLifecycle() {
-  const { rows, problems, s, users } = await editable("lifecycle");
+  const { rows, problems, s, users, rf } = await editable("lifecycle");
   const p = s.policy, d = p.default;
-  const { form, save } = settingsForm(rows, LIFECYCLE_META, users);
+  const { form, save } = settingsForm(rows, LIFECYCLE_META, users, rf);
   return [
     head("Lifecycle", "How each loose track is judged from Navidrome's signals", save),
     problemBanner(problems),
     form,
     EDIT_NOTE(),
-    h("h2", {}, "Rules"),
-    h("p", { class: "note" }, "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. The rules are edited in trawlerr.toml for now; editing them here comes next."),
-    matrix(d.rules, d.conditions),
-    Object.entries(p.users || {}).map(([u, rules]) => [h("h2", {}, `${u}'s own rules`), matrix(rules, d.conditions)]),
+    Object.entries(p.users || {}).map(([u, rules]) => [h("h2", {}, `${u}'s own rules (trawlerr.toml)`), matrix(rules, d.conditions)]),
     h("details", { class: "more" }, h("summary", {}, "What the conditions mean"),
       h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, Object.entries(d.conditions).map(([c, what]) => h("tr", {}, h("th", { scope: "row" }, COND_LABEL[c] || c), h("td", {}, h("code", {}, c), " ", what))))))),
   ];

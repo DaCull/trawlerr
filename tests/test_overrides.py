@@ -100,3 +100,45 @@ def test_settings_through_the_api(web):  # noqa: F811
     assert req(base, "/api/v1/settings", "POST", {"section": "gate", "key": "per_day", "reset": True}, admin)[0] == 200
     assert app.cfg.gate.per_day == 5
     assert req(base, "/api/v1/settings", "POST", {"section": "gate", "key": "per_day"}, admin)[0] == 400
+
+
+def test_the_rules_matrix(tmp_path):
+    from trawlerr.policy import DEFAULT_RULES, Policy, View
+
+    db = str(tmp_path / "t.db")
+    cfg = cfg_with_users()
+    cfg.lifecycle.rules = list(DEFAULT_RULES)  # as the loader leaves a file without rules
+    ov = Overrides(db, cfg)
+    ov.apply()
+    mine = [
+        {"name": "loved", "when": {"rating_min": 5}, "then": "upgrade"},
+        {"name": "", "when": {"in_playlist": "active"}, "then": "keep"},
+        {"name": "the rest", "when": {}, "then": "none"},
+    ]
+    shown = ov.set("lifecycle", "rules", mine, "cullen")
+    assert shown == mine and [r.then for r in cfg.lifecycle.rules] == ["upgrade", "keep", "none"]
+    policy = Policy(rules=cfg.lifecycle.rules, combine={}, playlist_active_days=30)
+    assert policy.verdict(View(rating=5), now=0)[0] == "upgrade"  # in effect
+
+    cfg2 = cfg_with_users()
+    cfg2.lifecycle.rules = list(DEFAULT_RULES)
+    ov2 = Overrides(db, cfg2)
+    ov2.apply()
+    assert [r.name for r in cfg2.lifecycle.rules] == ["loved", "", "the rest"]
+    row = next(v for v in ov2.view() if v["key"] == "rules")
+    assert row["source"] == "ui" and row["value"] == mine and len(row["file"]) == len(DEFAULT_RULES)
+
+    for bad, why in (
+        ([], "at least one"),
+        ([{"when": {"rating_min": "5"}, "then": "keep"}], "rating_min"),
+        ([{"when": {"loudness": 3}, "then": "keep"}], "unknown condition"),
+        ([{"when": {"in_playlist": "some"}, "then": "keep"}], "in_playlist"),
+        ([{"when": {}, "then": "delete"}], "then is one of"),
+        ([{"when": {}}], "needs `then`"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            ov2.set("lifecycle", "rules", bad, "cullen")
+    assert [r.name for r in cfg2.lifecycle.rules] == ["loved", "", "the rest"]  # unchanged
+
+    assert len(ov2.reset("lifecycle", "rules")) == len(DEFAULT_RULES)
+    assert cfg2.lifecycle.rules == list(DEFAULT_RULES)

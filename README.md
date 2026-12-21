@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.12, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.13, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -217,7 +217,8 @@ slskd, Navidrome, Lidarr and MusicBrainz answer, the background tasks with
 under the signed-in name.
 
 **Settings → Gate** and **Settings → Lifecycle** can be changed in the page (as
-in the *arr apps): **Save Changes** stores them in trawlerr's database, over
+in the *arr apps), the lifecycle rules matrix included (add, remove and reorder
+rules, add condition columns; users' own rules stay in the file): **Save Changes** stores them in trawlerr's database, over
 `trawlerr.toml`, and they take effect at once. Each one changed there shows the
 file's value and **Reset to file**. If a later edit of the file makes a stored
 change invalid (say, the user named as admin is gone), trawlerr uses the file's
