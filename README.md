@@ -290,3 +290,17 @@ mypy                # the typed modules listed in pyproject.toml
 The end-to-end test uses a real `musefs` binary (`MUSEFS_BIN`, or a musefs
 checkout in `MUSEFS_REPO`) and `ffmpeg` to make test audio; it is skipped
 without them.
+
+## License
+
+Copyright (C) 2026 DaCull
+
+trawlerr is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. It is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+If you run a modified trawlerr that other people use over a network, the AGPL
+asks you to offer them its source (section 13).

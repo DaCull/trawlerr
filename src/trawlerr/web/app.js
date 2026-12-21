@@ -249,7 +249,8 @@ async function pageStatus() {
       h("span", {}, h("span", { class: "k" }, "Version"), a.version),
       h("span", {}, h("span", { class: "k" }, "Admin"), a.admin || "?"),
       h("span", {}, h("span", { class: "k" }, "Users"), (a.users || []).join(", ") || "?"),
-      h("span", {}, h("span", { class: "k" }, "Source"), h("a", { href: a.source, rel: "noreferrer", target: "_blank" }, "github.com/DaCull/trawlerr"))),
+      h("span", {}, h("span", { class: "k" }, "Source"), h("a", { href: a.source, rel: "noreferrer", target: "_blank" }, "github.com/DaCull/trawlerr")),
+      h("span", {}, h("span", { class: "k" }, "License"), a.license || "AGPL-3.0-or-later")),
   ];
 }
 

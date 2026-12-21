@@ -165,4 +165,5 @@ def about(app: Any) -> dict[str, Any]:
         "admin": app.gate.admin(),
         "users": users,
         "source": "https://github.com/DaCull/trawlerr",
+        "license": "AGPL-3.0-or-later",
     }

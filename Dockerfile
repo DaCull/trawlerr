@@ -15,7 +15,7 @@ RUN apt-get update \
  && musefs --version
 
 WORKDIR /src
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir ".[musefs]" \
  && apt-get purge -y git && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /src
