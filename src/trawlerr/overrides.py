@@ -40,7 +40,37 @@ EDITABLE: dict[tuple[str, str], dict[str, Any]] = {
     ("lifecycle", "read_libraries"): {"kind": "list"},
     ("lifecycle", "judge_libraries"): {"kind": "list"},
     ("lifecycle", "combine"): {"kind": "combine", "choices": ["any", "all", "never"]},
+    ("lifecycle", "rules"): {"kind": "rules"},  # the default rules (users' own stay in the file)
 }
+
+
+def _encode(key: tuple[str, str], value: Any) -> Any:
+    """A setting as stored and shown (rules are objects in the config)."""
+    if key == ("lifecycle", "rules"):
+        return [{"name": r.name, "when": dict(r.when), "then": r.then} for r in value]
+    return value
+
+
+def _decode(key: tuple[str, str], value: Any) -> Any:
+    """A stored or sent value as the config holds it; ValueError if it can't be."""
+    if key == ("lifecycle", "rules"):
+        from .policy import parse_rules
+
+        if not isinstance(value, list) or not value:
+            raise ValueError("lifecycle.rules needs at least one rule")
+        return parse_rules(value, "lifecycle.rules")  # type: ignore[no-untyped-call]
+    return value
+
+
+def rules_form() -> dict[str, Any]:
+    """What the rules editor offers: each condition's type and meaning, the verdicts."""
+    from .policy import CONDITIONS, PLAYLIST, VERDICTS
+
+    return {
+        "conditions": {k: {"type": t.__name__, "means": d} for k, (t, d) in CONDITIONS.items()},
+        "playlist": list(PLAYLIST),
+        "verdicts": list(VERDICTS),
+    }
 
 
 class Overrides:
@@ -75,8 +105,8 @@ class Overrides:
                 self.problems.append(f"{key[0]}.{key[1]}: no longer changeable in the UI (ignored)")
                 continue
             trial = copy.deepcopy(self.cfg)
-            setattr(getattr(trial, key[0]), key[1], value)
             try:
+                setattr(getattr(trial, key[0]), key[1], _decode(key, value))
                 validate(trial)
             except ValueError as e:
                 self.problems.append(f"{key[0]}.{key[1]}: {e} (ignored)")
@@ -91,18 +121,18 @@ class Overrides:
         if (section, key) not in EDITABLE:
             raise ValueError(f"{section}.{key} can't be changed in the UI (edit trawlerr.toml)")
         trial = copy.deepcopy(self.cfg)
-        setattr(getattr(trial, section), key, value)
+        setattr(getattr(trial, section), key, _decode((section, key), value))
         validate(trial)  # ValueError says what's wrong
         value = getattr(getattr(trial, section), key)  # as normalised (combine gets its defaults)
         with self.lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO settings VALUES (?, ?, ?, ?, ?)",
-                (section, key, json.dumps(value), self.now(), by),
+                (section, key, json.dumps(_encode((section, key), value)), self.now(), by),
             )
             setattr(getattr(self.cfg, section), key, value)
         self.skipped.discard((section, key))
         self.problems = [p for p in self.problems if not p.startswith(f"{section}.{key}:")]
-        return value
+        return _encode((section, key), value)
 
     def reset(self, section: str, key: str) -> Any:
         """Back to what the file says; returns that value."""
@@ -113,7 +143,7 @@ class Overrides:
             setattr(getattr(self.cfg, section), key, copy.deepcopy(self.file[(section, key)]))
         self.skipped.discard((section, key))
         self.problems = [p for p in self.problems if not p.startswith(f"{section}.{key}:")]
-        return self.file[(section, key)]
+        return _encode((section, key), self.file[(section, key)])
 
     def view(self) -> list[dict[str, Any]]:
         """Every changeable setting: in effect, the file's value, where it comes from."""
@@ -126,8 +156,8 @@ class Overrides:
                     "section": section,
                     "key": key,
                     **how,
-                    "value": getattr(getattr(self.cfg, section), key),
-                    "file": self.file[(section, key)],
+                    "value": _encode((section, key), getattr(getattr(self.cfg, section), key)),
+                    "file": _encode((section, key), self.file[(section, key)]),
                     # ui: changed here and in effect; ignored: changed here, but invalid now
                     "source": ("ignored" if (section, key) in self.skipped else "ui") if stored else "file",
                     "changed": stored[1] if stored else None,

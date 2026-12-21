@@ -158,3 +158,21 @@ form.settings { background: var(--panel); border: 1px solid var(--line); border-
 .combine .verdict { min-width: 70px; text-align: center; }
 button.linkish { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; text-decoration: underline; }
 @media (max-width: 760px) { .setting { grid-template-columns: 1fr; } .setting .how .in { min-width: 0; width: 100%; } }
+
+/* rules editor */
+.setting.wide { grid-template-columns: 1fr; }
+.setting.wide .how { align-items: stretch; }
+.box.scroll { overflow-x: auto; }
+.t.matrix.edit { min-width: 0; }
+.t.matrix.edit td { padding: 6px 8px; }
+.t.matrix.edit .in { padding: 6px 8px; min-width: 0; }
+.t.matrix.edit td:nth-child(2) .in { width: 180px; }
+.in.tiny { width: 72px; }
+.nowrap { flex-wrap: nowrap; }
+.rules-tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+.rules-tools select.in { max-width: 420px; }
+.setting .how, .setting .what { min-width: 0; }
+.setting.wide .how > .rules-edit { min-width: 0; max-width: 100%; }
+.in.tiny { width: 64px; }
+.t.matrix.edit td:nth-child(2) .in { width: 160px; }
+.in.tiny.long { width: 104px; }
