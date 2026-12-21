@@ -101,3 +101,17 @@ def test_keys_command(tmp_path, capsys):
     kid = listing.split()[0]
     cli.cmd_keys(cfg, ns(add=None, scope="fetch", user=None, revoke=kid))
     assert Keys(cfg.server.database).check(secret) is None
+
+
+def test_only_an_admin_sends_past_the_caps(web):  # noqa: F811
+    app, base = web
+    app.gate._save(
+        {"id": "abc123", "releasegroup": "rg-1", "title": "First Album", "artist": "Example Band", "artist_mbid": "a",
+         "type": "Album", "requested_by": ["me"], "tracks": [], "state": "approved", "created": 1.0, "options": []}
+    )  # fmt: skip
+    admin = {"X-Api-Key": KEY}
+    _, _, body = req(base, "/api/v1/keys", "POST", {"name": "reckonerr"}, admin)
+    bot = {"X-Api-Key": json.loads(body)["secret"]}
+    assert req(base, "/api/v1/albums/abc123", "POST", {"action": "send_now"}, bot)[0] == 403
+    status, _, body = req(base, "/api/v1/albums/abc123", "POST", {"action": "send_now"}, admin)
+    assert status == 409 and b"no Lidarr" in body  # allowed; this test app has no Lidarr

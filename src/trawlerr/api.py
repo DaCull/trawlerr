@@ -207,8 +207,12 @@ def make_handler(app):
                 m = re.fullmatch(r"/api/v1/albums/([0-9a-f]+)", path)
                 if method == "POST" and m:
                     body = self._body(100_000)
-                    if body.get("action") not in ("approve", "reject"):
-                        raise ValueError('expected {"action": "approve" | "reject", "option"?: n, "note"?}')
+                    if body.get("action") not in ("approve", "reject", "send_now"):
+                        raise ValueError(
+                            'expected {"action": "approve" | "reject" | "send_now", "option"?: n, "note"?}'
+                        )
+                    if body["action"] == "send_now" and not web.is_admin(how):
+                        return self._send(403, {"error": "only an admin can send an album past the caps"})
                     option = body.get("option")
                     if option is not None and (not isinstance(option, int) or isinstance(option, bool) or option < 1):
                         raise ValueError("option must be the number of an alternative, from 1")

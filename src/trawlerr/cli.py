@@ -286,7 +286,12 @@ def cmd_albums(cfg, args):
 
     base, headers = _service(cfg, args)
     code = 0
-    for action, done, ids in (("approve", "approved", args.approve or []), ("reject", "rejected", args.reject or [])):
+    plans = (
+        ("approve", "approved", args.approve or []),
+        ("reject", "rejected", args.reject or []),
+        ("send_now", "sent past the caps", getattr(args, "send_now", None) or []),
+    )
+    for action, done, ids in plans:
         for ref in ids:
             rid, _, option = ref.partition("/")
             body = {"action": action, **({"option": int(option)} if option.isdigit() else {})}
@@ -411,6 +416,7 @@ def main(argv=None):
         "--approve", nargs="+", metavar="ID", help="let these go to Lidarr (within the caps); ID/1: its alternative"
     )
     a.add_argument("--reject", nargs="+", metavar="ID")
+    a.add_argument("--send-now", nargs="+", metavar="ID", help="send approved albums to Lidarr now, past the caps")
     a.add_argument("--all", action="store_true", help="include finished and rejected ones")
     a.add_argument("--url", help="service URL (default: this machine, configured port)")
     a.add_argument("--api-key", help="API key (default: from the config)")

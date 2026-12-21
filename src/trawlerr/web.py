@@ -82,6 +82,14 @@ FETCH_POSTS = (re.compile(r"/api/v1/requests"), re.compile(r"/api/v1/requests/[0
 ADMIN_ONLY_GETS = ("/api/v1/system/settings", "/api/v1/keys")
 
 
+def is_admin(how: str) -> bool:
+    """May this identity make admin decisions? Today everyone who can sign in is the
+    admin, and only the fetch key isn't. When other users get their own sign-in, they
+    must not pass this unless granted admin rights (sending past the caps, approving
+    tracker downloads, removing files)."""
+    return how in ("key", "session", "local")
+
+
 def fetch_may(method: str, path: str) -> bool:
     if method == "GET":
         return path not in ADMIN_ONLY_GETS

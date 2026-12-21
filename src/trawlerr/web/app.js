@@ -337,6 +337,12 @@ async function pageAlbums() {
     const [label, tone] = ALBUM_STATES[r.state] || [r.state, "off"];
     const buttons = [];
     if (["held", "rejected"].includes(r.state)) buttons.push(h("button", { class: "btn small primary", onclick: async () => { await albumAction(r.id, { action: "approve" }, "Approved"); render(); } }, "Approve"));
+    if (r.state === "approved" && (r.note || "").startsWith("waiting for room")) {
+      buttons.push(h("button", { class: "btn small primary", title: "Send it to Lidarr now, past the caps (it still counts toward them)", onclick: async () => {
+        const yes = await confirmDialog(`Send “${r.title}” now?`, "It goes to Lidarr straight away, past the daily and weekly caps, and still counts toward them. It downloads on the private-tracker account.", "Send now");
+        if (yes) { await albumAction(r.id, { action: "send_now" }, "Sent to Lidarr"); render(); }
+      } }, "Send now"));
+    }
     if (["held", "approved"].includes(r.state)) buttons.push(h("button", { class: "btn small", onclick: async () => { await albumAction(r.id, { action: "reject" }, "Rejected"); render(); } }, "Reject"));
     if (r.state === "imported") buttons.push(h("a", { href: "#/library/cleanup" }, "Loose copy: in Cleanup"));
     return h("tr", {},
