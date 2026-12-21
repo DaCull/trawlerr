@@ -311,6 +311,13 @@ async function albumBulk(ids, action) {
   render();
 }
 
+function gb(bytes) {
+  return `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1)} GB`;
+}
+function usageLine(u) {
+  const part = (name, x) => `${name}: ${x.albums}${x.albums_cap ? `/${x.albums_cap}` : ""} albums, ${gb(x.bytes)}${x.bytes_cap ? ` of ${gb(x.bytes_cap)}` : ""}`;
+  return `${part("today", u.day)} · ${part("this week", u.week)}`;
+}
 function albumCell(r) {
   const flag = r.flag ? h("span", { class: `tag ${r.flag}` }, r.flag.toUpperCase()) : null;
   const kids = [h("div", { class: "line" }, h("span", { class: "main" }, r.title), h("span", { class: "dim" }, r.artist), flag || h("span", { class: "dim" }, `· ${r.type || "Album"}`))];
@@ -325,7 +332,7 @@ function albumCell(r) {
 }
 
 async function pageAlbums() {
-  const { albums, room, admin } = await api(`/api/v1/albums${albumFilter ? `?state=${albumFilter}` : ""}`);
+  const { albums, room, usage, admin } = await api(`/api/v1/albums${albumFilter ? `?state=${albumFilter}` : ""}`);
   const rows = albums.map((r) => {
     const [label, tone] = ALBUM_STATES[r.state] || [r.state, "off"];
     const buttons = [];
@@ -337,7 +344,7 @@ async function pageAlbums() {
       h("td", {}, albumCell(r)),
       h("td", {}, (r.requested_by || []).join(", ")),
       h("td", {}, h("div", { class: "two" }, (r.tracks || []).map((t) => h("span", {}, t.title)))),
-      h("td", {}, h("div", { class: "two" }, h("span", { class: `state ${tone}` }, label), r.note ? h("span", { class: "sub" }, r.note) : null)),
+      h("td", {}, h("div", { class: "two" }, h("span", { class: `state ${tone}` }, label), r.size ? h("span", { class: "sub" }, gb(r.size)) : null, r.note ? h("span", { class: "sub" }, r.note) : null)),
       h("td", {}, h("div", { class: "rowbtns" }, buttons)));
   });
   const tbl = h("table", { class: "t" });
@@ -356,7 +363,7 @@ async function pageAlbums() {
       filter),
     h("div", { class: "banner" },
       h("span", {}, `Album requests download on ${admin ? `${admin}'s` : "the admin's"} private-tracker account, within the tracker's rules and ratio. Approve only what you'd fetch yourself.`),
-      h("span", { class: "push" }, room === null ? "No caps" : `Room: ${room} now`)),
+      h("span", { class: "push" }, room === null ? "No caps" : `Room: ${room} now`, usage ? ` · ${usageLine(usage)}` : "")),
     box,
     h("p", { class: "note" }, "Approving sends it to Lidarr right away (within the caps). Live and compilation picks always wait for you; their studio album can be approved instead."),
   ];
@@ -690,11 +697,12 @@ async function pageGate() {
   const g = s.gate;
   const labels = {
     hold: "Which requests wait for approval", hold_flagged: "Live and compilation picks always wait", per_day: "Albums a day", per_week: "Albums a week",
+    size_per_day_gb: "Size budget a day (GB)", size_per_week_gb: "Size budget a week (GB)",
     loose_after_upgrade: "Loose copy after an upgrade", poll_minutes: "Follow Lidarr every (minutes)", search_timeout_days: "Give up searching after (days)", admin: "Admin (tracker account holder)",
   };
   const hold = { all: "all (every request waits for the admin)", others: "others (only other users' requests wait)", none: "none (nothing waits, within the caps)" };
   const after = { propose: "propose it in Cleanup", remove: "remove it automatically", keep: "keep it" };
-  const shown = { ...g, hold: hold[g.hold] || g.hold, loose_after_upgrade: after[g.loose_after_upgrade] || g.loose_after_upgrade, admin: s.admin || g.admin, per_day: g.per_day || "no cap", per_week: g.per_week || "no cap" };
+  const shown = { ...g, hold: hold[g.hold] || g.hold, loose_after_upgrade: after[g.loose_after_upgrade] || g.loose_after_upgrade, admin: s.admin || g.admin, per_day: g.per_day || "no cap", per_week: g.per_week || "no cap", size_per_day_gb: g.size_per_day_gb || "no budget", size_per_week_gb: g.size_per_week_gb || "no budget" };
   return [
     head("Gate", "Album upgrades on the private-tracker account"),
     READONLY(),

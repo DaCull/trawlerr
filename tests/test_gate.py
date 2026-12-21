@@ -32,6 +32,7 @@ class FakeLidarr:
         self.albums, self.artists, self.searched, self.added, self.pending = {}, set(), [], [], set()
         self.next_id = 100
         self.stuck, self.refreshed, self.add_fails = False, [], 0
+        self.queued = {}
 
     def _new(self, rg, files=0, total=10):
         self.next_id += 1
@@ -65,6 +66,9 @@ class FakeLidarr:
 
     def monitor_and_search(self, album_id):
         self.searched.append(album_id)
+
+    def queued_size(self, album_id):
+        return self.queued.get(album_id, 0)
 
 
 def upgrade(path, mbid, users=("me",), title="Night Drive"):
@@ -159,13 +163,36 @@ def test_caps(gate):
     states = sorted(r["state"] for r in g.requests())
     assert states == ["approved", "searching"] and g.room() == 0
     waiting = g.requests(("approved",))[0]
-    assert waiting["note"] == "waiting for room under the caps (1 a day and 2 a week)"  # says why
+    assert waiting["note"] == "waiting for room under the caps (1 album a day)"  # says which
     clock[0] += DAY + 1
     g.dispatch()
     assert sorted(r["state"] for r in g.requests()) == ["searching", "searching"] and g.room() == 0  # week: 2
     assert g.get(waiting["id"])["note"] is None  # sent: the note goes
     cfg.gate.per_day = cfg.gate.per_week = 0
     assert g.room() is None
+
+
+def test_the_size_budget(gate):
+    g, lid, cfg, clock = gate
+    cfg.gate.hold, cfg.gate.per_day, cfg.gate.per_week = "none", 0, 0
+    cfg.gate.size_per_day_gb, cfg.gate.size_per_week_gb = 1, 0
+    one = lid._new("rg-1")
+    lid._new("rg-2")
+    g.run([upgrade("/dl/1", "rec-1")])
+    assert g.room() is None and g.usage()["day"]["bytes"] == 0  # sent; size not known yet
+    lid.queued[one["id"]] = 700_000_000  # Lidarr grabbed a 700 MB release
+    g.poll()
+    assert g.get(request_id("rg-1"))["size"] == 700_000_000 and g.room() is None  # under 1 GB
+    one["statistics"]["sizeOnDisk"] = 1_200_000_000  # imported: bigger than the torrent said
+    lid.queued.clear()
+    g.poll()
+    assert g.get(request_id("rg-1"))["size"] == 1_200_000_000 and g.room() == 0
+    g.run([upgrade("/dl/2", "rec-2")])
+    waiting = g.get(request_id("rg-2"))
+    assert waiting["state"] == "approved" and "1 GB a day" in waiting["note"]
+    clock[0] += DAY + 1
+    g.dispatch()
+    assert g.get(request_id("rg-2"))["state"] == "searching"  # the window moved on
 
 
 def test_already_owned_rejected_and_timeouts(gate):

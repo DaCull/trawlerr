@@ -113,6 +113,8 @@ hold_flagged = true                  # a live or compilation pick always waits f
 admin = ""                           # the tracker account holder ("" = the first user)
 per_day = 5                          # most albums sent to Lidarr in 24 hours (0 = no cap)
 per_week = 25                        # most in 7 days (0 = no cap)
+size_per_day_gb = 15                 # nothing more goes once albums grabbed in 24 hours reach this (0 = no budget)
+size_per_week_gb = 60                # likewise for 7 days
 search_timeout_days = 14             # give up on an album nothing was found for
 poll_minutes = 5                     # how often sent requests are followed in Lidarr (and approved ones sent)
 loose_after_upgrade = "propose"      # the loose copy once the album is in: propose / remove / keep

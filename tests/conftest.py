@@ -7,14 +7,18 @@ import sys
 import pytest
 
 HERE = os.path.dirname(__file__)
-MUSEFS_REPO = os.environ.get("MUSEFS_REPO", "/home/claude/musefs")
+MUSEFS_REPO = os.environ.get("MUSEFS_REPO", "")
 PY_MUSEFS = os.path.join(MUSEFS_REPO, "contrib/python-musefs/src")
-if os.path.isdir(PY_MUSEFS) and PY_MUSEFS not in sys.path:
+if MUSEFS_REPO and os.path.isdir(PY_MUSEFS) and PY_MUSEFS not in sys.path:
     sys.path.insert(0, PY_MUSEFS)
 
 
 def musefs_binary():
-    for p in (os.environ.get("MUSEFS_BIN"), os.path.join(MUSEFS_REPO, "target/release/musefs"), shutil.which("musefs")):
+    for p in (
+        os.environ.get("MUSEFS_BIN"),
+        MUSEFS_REPO and os.path.join(MUSEFS_REPO, "target/release/musefs"),
+        shutil.which("musefs"),
+    ):
         if p and os.access(p, os.X_OK):
             return p
     return None

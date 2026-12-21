@@ -198,6 +198,13 @@ class Cache:
         empty = isinstance(body, dict) and body.get("recordings") == []
         return body if self.now() - row[1] <= (self.empty_ttl_s if empty else self.ttl_s) else None
 
+    def prune(self):
+        """Forget answers past their time (they'd be asked again anyway). Returns how many."""
+        with self.lock:
+            cur = self.conn.execute("DELETE FROM mb_cache WHERE fetched < ?", (self.now() - self.ttl_s,))
+            self.conn.commit()
+        return cur.rowcount
+
     def put(self, key, body):
         with self.lock:
             self.conn.execute(

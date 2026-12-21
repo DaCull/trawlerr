@@ -1,6 +1,7 @@
 import os
 import sqlite3
 
+import pytest
 from conftest import make_flac, make_store
 
 from trawlerr.config import Library as LibConfig
@@ -106,6 +107,7 @@ def test_find_falls_back_to_the_plain_title_unless_a_version_is_asked(tmp_path):
 
 
 def test_register_waits_out_a_locked_store(tmp_path, monkeypatch):
+    pytest.importorskip("musefs_common")
     from trawlerr import library
 
     l = lib(tmp_path, [])
