@@ -1,5 +1,7 @@
 """Wiring: build the backends from the config and hold them together."""
 
+import logging
+
 from .acquire import Acquirer
 from .auth import Auth
 from .gate import Gate
@@ -111,3 +113,53 @@ class App:
                 rec or Recording(None, title or "", artist or ""), owned.title, owned.artist
             )
         return out
+
+    # -- for the web UI -------------------------------------------------------------
+    def settings(self):
+        """The settings in effect, as data, with every key left out (only whether it's set)."""
+        import dataclasses
+
+        out = {}
+        for f in dataclasses.fields(self.cfg):
+            section = getattr(self.cfg, f.name)
+            if f.name == "users":
+                out["users"] = [
+                    {"name": u.name, "navidrome_api_key": bool(u.navidrome_api_key), "own_rules": bool(u.rules)}
+                    for u in section
+                ]
+                continue
+            values = {}
+            for g in dataclasses.fields(section):
+                v = getattr(section, g.name)
+                if g.name.endswith("api_key"):
+                    v = bool(v)  # set or not; never the key
+                elif g.name == "rules":
+                    continue  # the policy, described below
+                values[g.name] = v
+            out[f.name] = values
+        out["policy"] = self.lifecycle.describe()
+        out["admin"] = self.gate.admin()
+        return out
+
+    def identify(self, track_id, mbid):
+        """Attach a MusicBrainz recording to a loose track nobody could identify (or a
+        wrong one): only its recording ID is written. The next judging places it on an
+        album. Returns {"track", "recording"}; raises KeyError or ValueError."""
+        from .acquire import info_of
+        from .lifecycle import track_id as id_of
+
+        mbid = (mbid or "").strip().lower()
+        if len(mbid) != 36 or mbid.count("-") != 4:
+            raise ValueError("mbid must be a MusicBrainz recording ID")
+        track = next((t for t in self.library.loose_tracks() if id_of(t["path"]) == track_id), None)
+        if not track:
+            raise KeyError("no such loose track")
+        rec = self.mb.lookup(mbid)
+        if not rec:
+            raise ValueError("MusicBrainz doesn't know that recording")
+        self.library.set_mbid(track["path"], rec.mbid)
+        try:
+            self.navidrome.scan()
+        except Exception as e:  # noqa: BLE001 - Navidrome picks it up at its next scan anyway
+            logging.getLogger(__name__).info("Navidrome scan after identifying failed: %s", e)
+        return {"track": {**track, "mbid": rec.mbid, "id": track_id}, "recording": info_of(rec)}

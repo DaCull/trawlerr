@@ -335,9 +335,10 @@ class Lifecycle:
         return out
 
     # -- deciding -----------------------------------------------------------------------
-    def decide(self):
+    def decide(self, every=False):
         """Judge every track: each user's verdict and what they add up to. Also keeps
-        the per-user block list current. Returns the report."""
+        the per-user block list current. Returns the report; with every=True it also
+        lists each track with its status and signals ("tracks")."""
         now = self.now()
         syncs = self.last_syncs()
         if not any(not r.get("error") for r in syncs):
@@ -380,12 +381,15 @@ class Lifecycle:
             report["ambiguous_libraries"] = unclear
         blocks, cleared = [], set()  # only the song that caused a block lifts it
         twins = {}  # same-tagged copies, grouped by the songs they could be
+        tracks = []  # with every=True: each track, its status and signals
         for t in self.judged():
             if t["ambiguous"]:
                 twins.setdefault(tuple(t["candidates"]), []).append(t)
+                tracks.append({**t, "status": "duplicate"})
                 continue
             if not t["matched"]:
                 report["unjudged"].append({**t, "why": "not in Navidrome (yet)"})
+                tracks.append({**t, "status": "unjudged", "why": "not in Navidrome (yet)"})
                 continue
             sid = t["navidrome_id"]
             verdicts = {}
@@ -414,12 +418,26 @@ class Lifecycle:
             )
             if decision["purge"]:
                 report["purge"].append(item)
+                status = "purge"
             elif decision["upgrade"]:
                 report["upgrade"].append(item)
+                status = "upgrade"
             elif decision["keep"]:
                 report["kept"] += 1
+                status = "kept"
             else:
                 report["undecided"] += 1
+                status = "undecided"
+            if every:
+                sig = {
+                    u: {
+                        "plays": signals.get(sid, {}).get(u, {}).get("play_count", 0),
+                        "rating": signals.get(sid, {}).get(u, {}).get("rating", 0),
+                        "starred": bool(signals.get(sid, {}).get(u, {}).get("starred")),
+                    }
+                    for u in verdicts
+                }
+                tracks.append({**item, "status": status, "signals": sig})
             if decision["blocked_for"]:
                 report["blocked"].append(item)
                 blocks += [(u, t, verdicts[u]["rule"]) for u in decision["blocked_for"]]
@@ -430,7 +448,18 @@ class Lifecycle:
             report["duplicates"] += self._duplicates(songs, copies, signals, member)
         if self.gate:
             self._album_view(report)
+        if every:
+            report["tracks"] = tracks
         return report
+
+    def unblock(self, user, artist, title):
+        """Lift one block by hand. True if there was one. A song still rated into a
+        block is blocked again at the next judging."""
+        with self.lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM blocks WHERE user = ? AND artist = ? AND title = ?", (user, artist, title)
+            )
+        return cur.rowcount > 0
 
     def _album_view(self, report):
         """Each upgrade's album request, and loose copies superseded by an album."""
