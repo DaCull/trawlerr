@@ -5,11 +5,10 @@ it ("Song (Single Edit)" for "Song (Single Version)"), so a later request with
 the same words wouldn't find it by name. trawlerr remembers the request's words
 and the file, and the library check asks here when the name doesn't match."""
 
-import sqlite3
 import threading
 
 from .matcher import tidy_title
-from .util import norm
+from .util import connect, norm
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS fetched_as (
@@ -25,7 +24,7 @@ def key(artist, title):
 
 class Remembered:
     def __init__(self, db_path):
-        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn = connect(db_path)
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)

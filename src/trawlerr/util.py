@@ -2,12 +2,24 @@
 
 import json
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def connect(path: str) -> sqlite3.Connection:
+    """A connection to trawlerr's own database, shared by several threads and parts
+    (jobs, lifecycle, gate, cache, auth): WAL lets readers and the one writer go
+    side by side, and a writer waits for a lock instead of failing."""
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+    if path != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 
 def norm(text):

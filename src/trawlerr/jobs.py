@@ -18,6 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span
+from .util import connect
 
 log = logging.getLogger("trawlerr")
 
@@ -60,7 +61,7 @@ class Jobs:
         queue_wait_max_s=7 * 86400,
         remembered=None,
     ):
-        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn = connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         with self.lock:
@@ -171,6 +172,25 @@ class Jobs:
         return len(rows)
 
     def _work(self, item_id):
+        """Run one track. Whatever goes wrong, it ends in a state: never left 'working'
+        (a requester waiting for the request to settle would wait forever)."""
+        try:
+            self._run(item_id)
+        except Exception as e:
+            log.exception("track %s couldn't be finished", item_id)
+            result = json.dumps({"state": "failed", "reason": f"{type(e).__name__}: {e}"})
+            for wait in (0, 5, 30):  # the store may be briefly locked
+                time.sleep(wait)
+                try:
+                    self._exec(
+                        "UPDATE items SET state = 'failed', result = ?, progress = '', updated = ? WHERE id = ?",
+                        (result, self.now(), item_id),
+                    )
+                    return
+                except Exception:  # noqa: BLE001 - try again; a restart requeues it anyway
+                    log.warning("marking track %s failed didn't work yet", item_id)
+
+    def _run(self, item_id):
         (row,) = self._query("SELECT request, ctx FROM items WHERE id = ?", (item_id,))
         req, ctx = json.loads(row["request"]), json.loads(row["ctx"] or "{}")
 

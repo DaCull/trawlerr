@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 
-from .util import norm
+from .util import connect, norm
 
 log = logging.getLogger("trawlerr")
 
@@ -57,7 +57,7 @@ class Gate:
         self.lifecycle = None  # set by App
         self._stop = threading.Event()
         self.last_run = None
-        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn = connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         with self.lock:

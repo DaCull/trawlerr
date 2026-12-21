@@ -147,9 +147,10 @@ class App:
         album. Returns {"track", "recording"}; raises KeyError or ValueError."""
         from .acquire import info_of
         from .lifecycle import track_id as id_of
+        from .musicbrainz import UUID
 
-        mbid = (mbid or "").strip().lower()
-        if len(mbid) != 36 or mbid.count("-") != 4:
+        mbid = (mbid or "").strip().lower() if isinstance(mbid, str) else ""
+        if not UUID.fullmatch(mbid):
             raise ValueError("mbid must be a MusicBrainz recording ID")
         track = next((t for t in self.library.loose_tracks() if id_of(t["path"]) == track_id), None)
         if not track:

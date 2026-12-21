@@ -222,8 +222,17 @@ A new password signs everyone out. Five wrong passwords from one address in
 five minutes pause signing in from it for five minutes. Sessions last
 `[web] session_days` (30). API keys keep working for bots and scripts.
 `[web] local_no_auth = true` skips signing in from private-network addresses
-(off by default; only for a network nobody else is on). `[web] enabled =
+(off by default). Anyone on that network then has full control, including
+approving tracker downloads and deleting files, so only use it on a network
+nobody else is on. Requests that came through a reverse proxy (with a
+`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header) never
+count as local, since the address trawlerr sees is the proxy's. `[web] enabled =
 false` turns the UI off and leaves the API.
+
+trawlerr speaks plain HTTP. On a private Docker network that's fine; anything
+reached from elsewhere should go through a reverse proxy or VPN that provides
+TLS. Prefer the `X-Api-Key` header to `?apikey=`: URLs end up in proxy logs
+(trawlerr's own log leaves query strings out).
 
 ## API (v1)
 
