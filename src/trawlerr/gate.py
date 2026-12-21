@@ -128,11 +128,27 @@ class Gate:
         """Album requests for the loose tracks the policy says to upgrade. Returns the
         tracks that can't be placed on an album (not identified on MusicBrainz)."""
         unplaced = []
-        known = {r["releasegroup"]: r for r in self.requests()}
+        requests = self.requests()
+        known = {r["releasegroup"]: r for r in requests}
+        # A track already in a request stays with it: after "approve <id>/1" the request
+        # holds another album than the track's own pick, and asking for the pick again
+        # would overwrite it (the ID comes from the pick), undoing the approval.
+        by_path = {}
+        for r in sorted(requests, key=lambda r: r["state"] != "held"):  # decided ones win
+            if r["state"] != "merged":
+                by_path.update({x["path"]: r for x in r["tracks"]})
         for t in upgrades:
             if not t.get("path"):
                 continue  # only loose tracks are upgraded
             users = sorted(u for u, v in t["verdicts"].items() if v["verdict"] == "upgrade")
+            r = by_path.get(t["path"])
+            if r and r.get("options") is not None:  # older requests go on below, to get their options
+                if set(users) - set(r["requested_by"]):
+                    r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
+                    if r["state"] == "held" and not self._held(r["requested_by"], r["flag"]):
+                        r.update(state="approved", decided=self.now(), decided_by="(policy)")
+                    self._save(r)
+                continue
             album = None
             if t.get("mbid"):
                 try:

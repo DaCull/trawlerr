@@ -355,6 +355,9 @@ def test_flagged_picks_wait_and_an_alternative_can_be_approved(gate):
         r = g.get(r["id"])
         assert (r["releasegroup"], r["title"], r["state"], r["flag"]) == ("rg-1", "First Album", "searching", "")
         assert r["options"][0]["releasegroup"] == "rg-live"  # the original pick, for the record
+        g.run([upgrade("/dl/5", "rec-live", title="Night Drive (Live)")])  # the next round
+        again = g.get(r["id"])  # still the approved alternative, not the pick held again
+        assert (again["releasegroup"], again["state"]) == ("rg-1", "searching") and len(g.requests()) == 1
         cfg.gate.hold_flagged = False
         ALBUMS["rec-live2"] = {**ALBUMS["rec-live"], "releasegroup": "rg-live2"}
         g.run([upgrade("/dl/6", "rec-live2")])
