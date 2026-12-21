@@ -336,6 +336,10 @@ In a container: `docker exec trawlerr trawlerr get "Artist - Title"` (with
 See [config.example.toml](config.example.toml). The config lives at
 `/config/trawlerr.toml` (or `$TRAWLERR_CONFIG`); keep it `chmod 600`.
 
+Set the container's time zone (`TZ=America/Phoenix`, say, under `environment:` in
+compose) so the times in trawlerr's log and command-line output are local; the web
+UI shows times in the browser's own time zone.
+
 ## Development
 
 ```sh

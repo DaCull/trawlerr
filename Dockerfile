@@ -25,6 +25,8 @@ VOLUME ["/config"]
 EXPOSE 7979
 HEALTHCHECK --interval=60s --timeout=5s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7979/api/v1/health', timeout=4)"
+# time-zone data, so TZ (e.g. TZ=America/Phoenix in compose) sets the local time used in output
+RUN [ -d /usr/share/zoneinfo/America ] || (apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*)
 # runs as an ordinary user; give the /config volume to UID 1000 (or set user: in compose)
 USER 1000:1000
 ENTRYPOINT ["trawlerr"]
