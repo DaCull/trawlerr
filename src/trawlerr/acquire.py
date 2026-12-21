@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 
 from . import matcher
 from .musicbrainz import Recording
-from .util import HttpError, bare_title, norm
+from .util import HttpError, bare_title, norm, revive
 
 log = logging.getLogger("trawlerr")
 
@@ -288,8 +288,8 @@ class Acquirer:
         return Result("awaiting_review", note, recording=info_of(rec), proposal=proposal)
 
     def _decide(self, decision, proposal, artist, title, progress, timings, ctx):
-        rec = Recording(**proposal["rec"])
-        cands = [matcher.Candidate(**c) for c in proposal["candidates"]]
+        rec = revive(Recording, proposal.get("rec"))
+        cands = [revive(matcher.Candidate, c) for c in proposal.get("candidates") or []]
         rejected = rejected_of(ctx)
         cands = [c for c in cands if (c.username, c.filename) not in rejected]
         action = decision.get("action")
@@ -316,7 +316,7 @@ class Acquirer:
                 return owned
             if action == "pick":
                 n = int(decision.get("candidate", -1))
-                pool = [matcher.Candidate(**c) for c in proposal["candidates"]]
+                pool = [revive(matcher.Candidate, c) for c in proposal.get("candidates") or []]
                 if not 0 <= n < len(pool):
                     raise ValueError(f"no candidate {n}")
                 result = self._fetch(rec, [pool[n]], progress, timings, ctx)
@@ -436,7 +436,7 @@ class Acquirer:
     def poll_parked(self, parked):
         """Check on a download set aside in an uploader's queue: ("wait", progress),
         ("done", None) when the file has arrived, or ("failed", reason)."""
-        cand = matcher.Candidate(**parked["cand"])
+        cand = revive(matcher.Candidate, parked.get("cand"))
         t = self.slskd.transfer(cand.username, cand.filename)
         if t is None:  # slskd forgot it (restarted, or cleared): queue it again
             try:
@@ -457,18 +457,18 @@ class Acquirer:
         return "wait", f"downloading from {cand.username}" + (f", {pct:.0f}%" if pct else "")
 
     def cancel_parked(self, parked):
-        cand = matcher.Candidate(**parked["cand"])
+        cand = revive(matcher.Candidate, parked.get("cand"))
         t = self.slskd.transfer(cand.username, cand.filename)
         if t:
             self.slskd.cancel(cand.username, t.get("id"))
 
     def parked_failed(self, parked, why):
-        rec = Recording(**parked["rec"])
+        rec = revive(Recording, parked.get("rec"))
         failures = [*parked.get("failures", []), f"{parked['cand']['username']}: {why}"]
         return self._failed(rec, "every candidate failed", parked.get("tried", 1), parked.get("of", 1), failures)
 
     def _finish_parked(self, parked, progress, timings):
-        rec, cand = Recording(**parked["rec"]), matcher.Candidate(**parked["cand"])
+        rec, cand = revive(Recording, parked.get("rec")), revive(matcher.Candidate, parked.get("cand"))
         with self._lock_for(key_of(rec)):
             path = self.slskd.local_path(cand.filename, cand.size or None)
             if not path:

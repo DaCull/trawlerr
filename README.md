@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.9, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.10, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -158,7 +158,12 @@ requests wait for the admin whatever `hold` says (`hold_flagged`, on by default)
 
 `[gate] hold`: `all` (every request waits for approval; the default), `others`
 (requests the admin's own signals didn't trigger wait) or `none`. Approved requests
-go to Lidarr within `per_day` (5) and `per_week` (25) albums. An artist Lidarr
+go to Lidarr within `per_day` (5) and `per_week` (25) albums, and within a size
+budget: once the albums Lidarr has grabbed in the last 24 hours add up to
+`size_per_day_gb` (15), or in 7 days to `size_per_week_gb` (60), nothing more goes
+until older ones leave the window (0 turns a budget off). The size is only known
+once Lidarr has picked a release, so the budget can be overshot by the album that
+reaches it; Lidarr's quality profile sizes limit each album. An artist Lidarr
 doesn't have is added unmonitored (no new albums, no search) with only that album
 monitored, and refreshed so Lidarr lists its albums; the album is then searched
 for. Approved requests are sent, and sent ones followed, every `poll_minutes` (5). A request is followed until the album

@@ -6,6 +6,7 @@ import os
 import socket
 import sqlite3
 
+import pytest
 from test_web import KEY, req, web  # noqa: F401 - fixture
 
 from trawlerr.config import Config
@@ -82,15 +83,26 @@ def test_downloaded_paths_stay_in_the_downloads_folder(tmp_path):
     assert s.local_path("..") is None
 
 
+def seed(jobs, items):
+    """Tracks straight into the store (no worker picks them up): [(state, ctx text)]."""
+    jobs._exec("INSERT INTO jobs VALUES ('j1', ?, 'test')", (jobs.now(),))
+    for n, (state, ctx) in enumerate(items, 1):
+        jobs._exec(
+            "INSERT INTO items (job_id, position, request, state, updated, ctx) VALUES ('j1', ?, ?, ?, ?, ?)",
+            (n, json.dumps({"artist": "Example Band", "title": f"Track {n}"}), state, jobs.now(), ctx),
+        )
+
+
 def test_a_track_that_breaks_is_failed_not_left_working(tmp_path):
     class Boom:
         def acquire(self, *a):
             raise AssertionError("never reached")
 
     jobs = Jobs(str(tmp_path / "j.db"), Boom(), 1)
-    jid = jobs.submit([{"artist": "Example Band", "title": "Night Drive"}], "test")
     jobs.shutdown()
-    jobs._exec("UPDATE items SET ctx = '{not json', state = 'working'")
+    jid = "j1"
+    seed(jobs, [("working", "{not json")])  # a damaged context just reads as empty...
+    jobs._exec("UPDATE items SET request = '{not json'")  # ...but a damaged request can't run
     item = jobs._query("SELECT id FROM items")[0]["id"]
     jobs._work(item)
     t = jobs.get(jid)["tracks"][0]
@@ -144,3 +156,77 @@ def test_fetch_key_settings():
     assert any("fetch_api_key must be 16+" in p for p in problems(cfg))
     cfg.server.fetch_api_key = KEY
     assert any("must differ" in p for p in problems(cfg))
+
+
+def test_saved_reviews_and_parked_downloads_from_other_versions(tmp_path):
+    """A proposal or parked download saved in a shape this version can't read ends
+    the track with a reason; an extra field from a newer shape is just ignored."""
+    from trawlerr.acquire import Result
+
+    class Acq:
+        def poll_parked(self, parked):
+            from trawlerr import matcher
+            from trawlerr.util import revive
+
+            revive(matcher.Candidate, parked.get("cand"))  # what the real one does first
+            return "wait", ""
+
+        def parked_failed(self, parked, detail):
+            return Result("not_found", detail)
+
+    jobs = Jobs(str(tmp_path / "j.db"), Acq(), 1)
+    jobs.shutdown()
+    old_review = {"proposal": {"searched_at": jobs.now(), "candidates": "not a list"}}
+    old_parked = {"parked": {"cand": {"username": "u"}, "until": jobs.now() + 999}}
+    rec = {"mbid": "", "title": "Newer Review", "artist": "Example Band", "a_field_from_later": 1}
+    cand = {"username": "u", "filename": "f.flac", "size": 1, "fmt": "flac", "length": 200.0, "free_slot": True}
+    cand |= {"queue_length": 0, "upload_speed": 1, "something_new": True}
+    newer = {"proposal": {"searched_at": jobs.now(), "rec": rec, "candidates": [cand], "alternatives": []}}
+    seed(
+        jobs,
+        [
+            ("awaiting_review", json.dumps(old_review)),
+            ("waiting_for_uploader", json.dumps(old_parked)),
+            ("awaiting_review", json.dumps(newer)),
+        ],
+    )
+    job = "j1"
+    t = jobs.get(job)["tracks"]
+    assert t[0]["state"] == "expired" and "another trawlerr version" in t[0]["reason"]
+    assert t[2]["state"] == "awaiting_review" and t[2]["review"]["candidates"][0]["format"] == "FLAC"
+    jobs._sweep_parked()
+    t = jobs.get(job)["tracks"]
+    assert t[1]["state"] == "not_found" and "another trawlerr version" in t[1]["reason"]
+    from trawlerr import matcher
+    from trawlerr.musicbrainz import Recording
+    from trawlerr.util import StoredStateError, revive
+
+    assert revive(Recording, rec).title == "Newer Review" and revive(matcher.Candidate, cand).username == "u"
+    with pytest.raises(StoredStateError):
+        revive(Recording, {"title": "no artist or mbid"})
+
+
+def test_old_history_and_cache_are_pruned(tmp_path):
+    from trawlerr.musicbrainz import Cache
+
+    clock = [1_000_000_000.0]
+    jobs = Jobs(str(tmp_path / "j.db"), object(), 1, now=lambda: clock[0])
+    jobs.shutdown()
+    jobs._exec("INSERT INTO jobs VALUES ('j1', ?, 'test')", (clock[0],))
+    for n, state in enumerate(("fetched", "not_found", "queued"), 1):
+        jobs._exec(
+            "INSERT INTO items (job_id, position, request, state, updated) VALUES ('j1', ?, '{}', ?, ?)",
+            (n, state, clock[0]),
+        )
+    cache = Cache(str(tmp_path / "j.db"), now=lambda: clock[0])
+    cache.put("old", {"x": 1})
+    jobs.housekeeping.append(cache.prune)
+    assert jobs.prune() == 0  # nothing old yet
+    clock[0] += 181 * 86400
+    cache.put("new", {"x": 2})
+    assert jobs.prune() == 1  # only the miss
+    assert sorted(r["state"] for r in jobs._query("SELECT state FROM items")) == ["fetched", "queued"]
+    assert cache.get("old") is None and cache.conn.execute("SELECT count(*) FROM mb_cache").fetchone()[0] == 1
+    jobs.keep_history_days = 0
+    jobs._exec("UPDATE items SET state = 'failed'")
+    assert jobs.prune() == 0  # 0 keeps everything

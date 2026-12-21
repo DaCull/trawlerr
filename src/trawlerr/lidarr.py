@@ -28,6 +28,11 @@ class Lidarr:
         found = self._get("/artist", mbId=artist_mbid) or []
         return found[0] if found else None
 
+    def queued_size(self, album_id):
+        """Bytes of the album's download(s) in Lidarr's queue (0 if none)."""
+        items = self._get("/queue/details", albumIds=album_id, includeAlbum="false") or []
+        return sum(int(i.get("size") or 0) for i in items if i.get("albumId") in (album_id, None))
+
     @staticmethod
     def complete(album):
         """Every track of the album has a file."""

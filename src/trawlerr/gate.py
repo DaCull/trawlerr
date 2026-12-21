@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS album_requests (
     id TEXT PRIMARY KEY, releasegroup TEXT UNIQUE NOT NULL, title TEXT, artist TEXT, artist_mbid TEXT,
     type TEXT, requested_by TEXT NOT NULL, tracks TEXT NOT NULL, state TEXT NOT NULL, note TEXT,
     created REAL NOT NULL, decided REAL, decided_by TEXT, sent REAL, lidarr_album_id INTEGER,
-    imported REAL, flag TEXT, options TEXT
+    imported REAL, flag TEXT, options TEXT, size INTEGER
 );
 """
 ALBUM_KEYS = ("releasegroup", "title", "artist", "artist_mbid", "type")
@@ -63,9 +63,9 @@ class Gate:
         with self.lock:
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(album_requests)")}
-            for col in ("flag", "options"):  # a 0.5.0/0.5.1 database
+            for col, kind in (("flag", "TEXT"), ("options", "TEXT"), ("size", "INTEGER")):  # older databases
                 if col not in cols:
-                    self.conn.execute(f"ALTER TABLE album_requests ADD COLUMN {col} TEXT")
+                    self.conn.execute(f"ALTER TABLE album_requests ADD COLUMN {col} {kind}")
 
     # -- the queue ------------------------------------------------------------------------
     def requests(self, states=None):
@@ -83,7 +83,7 @@ class Gate:
     def _save(self, r):
         with self.lock, self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     r["id"],
                     r["releasegroup"],
@@ -103,6 +103,7 @@ class Gate:
                     r.get("imported"),
                     r.get("flag") or "",
                     json.dumps(r["options"]) if r.get("options") is not None else None,
+                    r.get("size"),
                 ),
             )
 
@@ -255,15 +256,35 @@ class Gate:
         return r["id"]
 
     # -- caps and Lidarr ----------------------------------------------------------------
-    def room(self):
-        """How many more albums may go to Lidarr now (None: no cap)."""
+    def usage(self):
+        """Albums sent and their sizes (as far as Lidarr has told) in the last day and
+        week, against the caps: {"day": {...}, "week": {...}}; sizes in bytes."""
         g, now = self.cfg.gate, self.now()
-        sent = [r["sent"] for r in self.requests() if r.get("sent")]
+        sent = [(r["sent"], r.get("size") or 0) for r in self.requests() if r.get("sent")]
+        out = {}
+        for name, span, count_cap, gb_cap in (
+            ("day", DAY, g.per_day, g.size_per_day_gb),
+            ("week", 7 * DAY, g.per_week, g.size_per_week_gb),
+        ):
+            recent = [size for at, size in sent if now - at < span]
+            out[name] = {
+                "albums": len(recent),
+                "albums_cap": count_cap or None,
+                "bytes": sum(recent),
+                "bytes_cap": int(gb_cap * 1e9) if gb_cap else None,
+            }
+        return out
+
+    def room(self):
+        """How many more albums may go to Lidarr now (None: no cap). The size budget
+        is counted from what Lidarr has grabbed: once a day's or week's total reaches
+        it, nothing more goes until older albums leave the window."""
         left = []
-        if g.per_day:
-            left.append(g.per_day - sum(now - s < DAY for s in sent))
-        if g.per_week:
-            left.append(g.per_week - sum(now - s < 7 * DAY for s in sent))
+        for u in self.usage().values():
+            if u["albums_cap"]:
+                left.append(u["albums_cap"] - u["albums"])
+            if u["bytes_cap"] and u["bytes"] >= u["bytes_cap"]:
+                left.append(0)
         return max(0, min(left)) if left else None
 
     def dispatch(self):
@@ -286,9 +307,14 @@ class Gate:
         return sent
 
     def _waiting_for_room(self):
-        g = self.cfg.gate
-        caps = " and ".join(c for c in (g.per_day and f"{g.per_day} a day", g.per_week and f"{g.per_week} a week") if c)
-        note = f"waiting for room under the caps ({caps})"
+        full = []  # only the caps that are reached now
+        for span, u in zip(("a day", "a week"), self.usage().values(), strict=True):
+            if u["albums_cap"] and u["albums"] >= u["albums_cap"]:
+                n = u["albums_cap"]
+                full.append(f"{n} album{'' if n == 1 else 's'} {span}")
+            if u["bytes_cap"] and u["bytes"] >= u["bytes_cap"]:
+                full.append(f"{u['bytes_cap'] / 1e9:g} GB {span}")
+        note = f"waiting for room under the caps ({' and '.join(full) or 'caps'})"
         for r in self.requests(("approved",)):
             if r.get("note") != note:
                 r["note"] = note
@@ -322,6 +348,8 @@ class Gate:
         for r in self.requests(("adding", "searching")):
             try:
                 album = self.lidarr.album(r["releasegroup"])
+                if album and r["state"] == "searching":
+                    self._note_size(r, album)
                 if r["state"] == "adding":
                     if not album and now - r["sent"] > ADD_NUDGE_S:
                         album = self._nudge(r)
@@ -337,6 +365,17 @@ class Gate:
                 self._save(r)
             except Exception as e:  # noqa: BLE001 - Lidarr briefly unreachable: look again later
                 log.info("checking album request %s in Lidarr failed: %s", r["id"], e)
+
+    def _note_size(self, r, album):
+        """What the album costs on the tracker: the grabbed release's size while it
+        downloads, then the size on disk. Kept as the largest seen."""
+        size = (album.get("statistics") or {}).get("sizeOnDisk") or 0
+        try:
+            size = max(size, self.lidarr.queued_size(album["id"]))
+        except Exception as e:  # noqa: BLE001 - the size can wait for the next round
+            log.info("reading Lidarr's queue for album request %s failed: %s", r["id"], e)
+        if size > (r.get("size") or 0):
+            r["size"] = size
 
     def _nudge(self, r):
         """An added artist's album still isn't listed (a big discography's refresh can fail

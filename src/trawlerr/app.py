@@ -36,6 +36,9 @@ class App:
             remembered=self.remembered,
             **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {}),
         )
+        self.jobs.keep_history_days = cfg.acquire.keep_history_days
+        if getattr(self.mb, "cache", None) is not None:
+            self.jobs.housekeeping.append(self.mb.cache.prune)
         self.lifecycle = Lifecycle(
             cfg,
             self.navidrome,

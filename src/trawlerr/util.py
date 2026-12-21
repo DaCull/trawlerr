@@ -11,6 +11,25 @@ import urllib.parse
 import urllib.request
 
 
+class StoredStateError(ValueError):
+    """Something trawlerr saved earlier (a review's proposal, a parked download) that
+    this version can't read back: the track is ended, never left hanging."""
+
+
+def revive(cls, data):
+    """A dataclass from what was saved: unknown fields (a newer or older shape) are
+    left out; a missing required one is a StoredStateError."""
+    import dataclasses
+
+    if not isinstance(data, dict):
+        raise StoredStateError(f"{cls.__name__}: not a saved record")
+    names = {f.name for f in dataclasses.fields(cls)}
+    try:
+        return cls(**{k: v for k, v in data.items() if k in names})
+    except TypeError as e:
+        raise StoredStateError(f"{cls.__name__}: {e}") from None
+
+
 def connect(path: str) -> sqlite3.Connection:
     """A connection to trawlerr's own database, shared by several threads and parts
     (jobs, lifecycle, gate, cache, auth): WAL lets readers and the one writer go

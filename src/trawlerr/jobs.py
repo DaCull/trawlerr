@@ -18,7 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span
-from .util import connect
+from .util import StoredStateError, connect
 
 log = logging.getLogger("trawlerr")
 
@@ -40,6 +40,7 @@ WAITING = "awaiting_review"
 MAX_TRACKS_PER_JOB = 500
 ACTIONS = ("accept", "pick", "another", "retry", "cancel", "reject")
 REQUEST_KEYS = ("artist", "title", "album", "mbid", "isrc", "length")
+STATE_VERSION = 1  # the shape of saved proposals and parked downloads
 SWEEP_S = 60  # how often reviews past their window and downloads set aside are looked at
 
 
@@ -76,6 +77,7 @@ class Jobs:
         self.queue_wait_s, self.queue_wait_max_s = queue_wait_s, queue_wait_max_s
         self.remembered = remembered
         self.last_sweep, self.sweep_every = None, SWEEP_S
+        self.keep_history_days, self.housekeeping, self.last_prune = 180, [], 0.0
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
         self._stop = threading.Event()
         if remembered is not None:
@@ -84,7 +86,7 @@ class Jobs:
     def _backfill_remembered(self):
         """Tracks fetched before trawlerr remembered request wordings (0.3.5)."""
         for r in self._query("SELECT request, result, updated FROM items WHERE state = 'fetched' ORDER BY updated"):
-            req, res = json.loads(r["request"]), json.loads(r["result"] or "{}")
+            req, res = load_ctx(r["request"]), load_ctx(r["result"])
             if req.get("artist") and req.get("title") and res.get("path"):
                 self.remembered.remember(req["artist"], req["title"], res["path"], r["updated"])
 
@@ -192,7 +194,7 @@ class Jobs:
 
     def _run(self, item_id):
         (row,) = self._query("SELECT request, ctx FROM items WHERE id = ?", (item_id,))
-        req, ctx = json.loads(row["request"]), json.loads(row["ctx"] or "{}")
+        req, ctx = json.loads(row["request"]), load_ctx(row["ctx"])
 
         def progress(msg):
             self._exec("UPDATE items SET progress = ?, updated = ? WHERE id = ?", (msg, self.now(), item_id))
@@ -206,6 +208,8 @@ class Jobs:
                 ctx["proposal"] = proposal
             if state == PARKED:
                 ctx["parked"] = parked
+            if state in (WAITING, PARKED):
+                ctx["v"] = STATE_VERSION  # the shape of what's saved, for later versions
             if state == "fetched" and self.remembered is not None and req.get("artist") and req.get("title"):
                 self.remembered.remember(req["artist"], req["title"], payload.get("path"), self.now())
         except Exception as e:
@@ -226,8 +230,8 @@ class Jobs:
         if not rows:
             raise KeyError("no such track")
         row = rows[0]
-        state, ctx = self._state(row), json.loads(row["ctx"] or "{}")
-        req = json.loads(row["request"])
+        state, ctx = self._state(row), load_ctx(row["ctx"])
+        req = load_ctx(row["request"])
 
         if state == PARKED and action in ("cancel", "retry"):  # stop waiting for the uploader
             self.acquirer.cancel_parked(ctx.pop("parked"))
@@ -255,7 +259,7 @@ class Jobs:
         elif action == "reject":
             if state != "fetched":
                 raise Conflict(f"only a fetched track can be rejected; this one is {state}")
-            result = json.loads(row["result"] or "{}")
+            result = load_ctx(row["result"])
             self.acquirer.reject(result.get("path"), result.get("source") or {}, ctx)
         elif action == "retry":
             if state in ("queued", "working"):
@@ -293,7 +297,7 @@ class Jobs:
             raise Conflict("the track changed meanwhile; read it again")
 
     def _set_expired(self, row):
-        ctx = json.loads(row["ctx"] or "{}")
+        ctx = load_ctx(row["ctx"])
         ctx.pop("proposal", None)
         res = {"state": "expired", "reason": f"the review wasn't answered within {human_span(self._window(ctx))}"}
         try:
@@ -306,7 +310,7 @@ class Jobs:
         expire, accept trawlerr's pick, or skip the track. Returns how many."""
         acted = self._sweep_parked()
         for row in self._query("SELECT * FROM items WHERE state = ?", (WAITING,)):
-            ctx = json.loads(row["ctx"] or "{}")
+            ctx = load_ctx(row["ctx"])
             proposal = ctx.get("proposal") or {}
             window = self._window(ctx)
             if self.now() - proposal.get("searched_at", 0) <= window:
@@ -333,10 +337,13 @@ class Jobs:
         end those that failed or ran out of time. Returns how many moved on."""
         moved = 0
         for row in self._query("SELECT * FROM items WHERE state = ?", (PARKED,)):
-            ctx = json.loads(row["ctx"] or "{}")
+            ctx = load_ctx(row["ctx"])
             parked = ctx.get("parked") or {}
             try:
                 how, detail = self.acquirer.poll_parked(parked)
+            except StoredStateError:
+                how, detail = "failed", "saved by another trawlerr version: ask again (retry)"
+                ctx["parked"] = {}
             except Exception as e:  # noqa: BLE001 - slskd briefly unreachable: look again later
                 log.info("checking a queued download failed: %s", e)
                 continue
@@ -346,7 +353,10 @@ class Jobs:
                     self.pool.submit(self._work, row["id"])
                 elif how == "failed":
                     ctx.pop("parked", None)
-                    result = self.acquirer.parked_failed(parked, detail).as_dict()
+                    try:
+                        result = self.acquirer.parked_failed(parked, detail).as_dict()
+                    except StoredStateError:
+                        result = {"state": "not_found", "reason": detail}
                     result.pop("proposal", None), result.pop("parked", None)
                     self._update(row, PARKED, "not_found", ctx, result=result)
                 else:
@@ -365,19 +375,48 @@ class Jobs:
             while not self._stop.wait(every):
                 try:
                     self.sweep()
+                    if time.time() - self.last_prune > 86400:  # once a day
+                        self.last_prune = time.time()
+                        self.prune()
                 except Exception:
                     log.exception("sweep failed")
                 self.last_sweep = time.time()
 
         threading.Thread(target=loop, name="sweep", daemon=True).start()
 
+    def prune(self):
+        """Forget old finished tracks that brought nothing, and requests left empty; run
+        the other housekeeping (the MusicBrainz cache). Fetched tracks stay: they are
+        the record of what's in the loose library. Returns how many tracks went."""
+        gone = 0
+        if self.keep_history_days:
+            cutoff = self.now() - self.keep_history_days * 86400
+            idle = [s for s in FINAL if s != "fetched"]
+            with self.lock, self.conn:
+                cur = self.conn.execute(
+                    f"DELETE FROM items WHERE state IN ({', '.join('?' * len(idle))}) AND updated < ?", (*idle, cutoff)
+                )
+                gone = cur.rowcount
+                self.conn.execute("DELETE FROM jobs WHERE id NOT IN (SELECT DISTINCT job_id FROM items)")
+        for job in self.housekeeping:
+            try:
+                job()
+            except Exception:
+                log.exception("housekeeping failed")
+        if gone:
+            log.info("forgot %d old finished tracks", gone)
+        return gone
+
     # -- reading -------------------------------------------------------------
     def _state(self, r):
         """awaiting_review past its window reads as expired (a final state) when the
-        request said so; accept and skip are carried out by the sweeper."""
+        request said so; accept and skip are carried out by the sweeper. So does a
+        review saved in a shape this version can't read."""
         if r["state"] == WAITING:
-            ctx = json.loads(r["ctx"] or "{}")
+            ctx = load_ctx(r["ctx"])
             proposal = ctx.get("proposal") or {}
+            if not readable(proposal):
+                return "expired"
             past = self.now() - proposal.get("searched_at", 0) > self._window(ctx)
             if past and ctx.get("on_timeout", "expire") == "expire":
                 return "expired"
@@ -385,17 +424,20 @@ class Jobs:
 
     def _item(self, r):
         state = self._state(r)
-        out = {"n": r["position"], "request": json.loads(r["request"]), "state": state}
+        out = {"n": r["position"], "request": load_ctx(r["request"]), "state": state}
         if r["progress"]:
             out["progress"] = r["progress"]
         if r["result"]:
-            res = json.loads(r["result"])
+            res = load_ctx(r["result"])
             out.update(
                 {k: res.get(k) for k in ("reason", "navidrome_id", "recording", "source", "timings") if res.get(k)}
             )
-        ctx = json.loads(r["ctx"] or "{}")
+        ctx = load_ctx(r["ctx"])
         if state == "expired" and r["state"] == WAITING:
-            out["reason"] = f"the review wasn't answered within {human_span(self._window(ctx))}"
+            if not readable(ctx.get("proposal") or {}):
+                out["reason"] = "the review was saved by another trawlerr version: ask again (retry)"
+            else:
+                out["reason"] = f"the review wasn't answered within {human_span(self._window(ctx))}"
         if state == WAITING:
             out["review"] = review_view(ctx["proposal"], self._window(ctx), ctx.get("on_timeout", "expire"))
         if state == PARKED and ctx.get("parked"):
@@ -449,7 +491,7 @@ class Jobs:
         return [self._listed(r) for r in rows]
 
     def _listed(self, r):
-        ctx = json.loads(r["ctx"] or "{}")
+        ctx = load_ctx(r["ctx"])
         return {
             "job": r["job_id"],
             "client": r["client"],
@@ -462,7 +504,7 @@ class Jobs:
         """{file path: Navidrome song ID} for tracks trawlerr fetched (newest wins)."""
         out = {}
         for r in self._query("SELECT result FROM items WHERE state = 'fetched' ORDER BY updated"):
-            res = json.loads(r["result"] or "{}")
+            res = load_ctx(r["result"])
             if res.get("path") and res.get("navidrome_id"):
                 out[res["path"]] = res["navidrome_id"]
         return out
@@ -470,6 +512,25 @@ class Jobs:
     def shutdown(self):
         self._stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def load_ctx(text):
+    """A track's saved JSON object (context, request, result); unreadable (damaged, or
+    from who knows where) counts as empty, for showing it."""
+    try:
+        ctx = json.loads(text or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return ctx if isinstance(ctx, dict) else {}
+
+
+def readable(proposal):
+    """Can this version show (and act on) a saved review proposal?"""
+    try:
+        review_view(proposal)
+        return True
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
 
 
 def review_view(proposal, window=REVIEW_WINDOW_S, on_timeout="expire"):
@@ -485,7 +546,9 @@ def review_view(proposal, window=REVIEW_WINDOW_S, on_timeout="expire"):
                 "candidate": i,
                 "user": c["username"],
                 "file": c["filename"],
-                "format": {"flac": "FLAC", "v0": "MP3 V0", "320": "MP3 320", "mp3": "MP3"}[c["fmt"]],
+                "format": {"flac": "FLAC", "v0": "MP3 V0", "320": "MP3 320", "mp3": "MP3"}.get(
+                    c.get("fmt"), c.get("fmt")
+                ),
                 "length": c.get("length"),
                 "length_matches": ok,
                 "free_slot": c.get("free_slot"),

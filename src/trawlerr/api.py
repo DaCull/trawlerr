@@ -171,7 +171,10 @@ def make_handler(app):
                 if method == "GET" and path == "/api/v1/albums":
                     states = (query.get("state") or [None])[0]
                     reqs = app.gate.requests(tuple(states.split(",")) if states else None)
-                    return self._send(200, {"albums": reqs, "room": app.gate.room(), "admin": app.gate.admin()})
+                    return self._send(
+                        200,
+                        {"albums": reqs, "room": app.gate.room(), "usage": app.gate.usage(), "admin": app.gate.admin()},
+                    )
                 m = re.fullmatch(r"/api/v1/albums/([0-9a-f]+)", path)
                 if method == "POST" and m:
                     body = self._body(100_000)

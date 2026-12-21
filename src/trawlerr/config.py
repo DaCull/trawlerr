@@ -63,6 +63,9 @@ class Acquire:
     # every minute), unless the request says otherwise, and the longest it may ask for
     queue_wait_s: int = 48 * 3600
     queue_wait_max_s: int = 7 * 86400
+    # finished tracks that brought nothing (not found, failed, cancelled ...) are
+    # forgotten after this many days; fetched ones are kept (0 = keep everything)
+    keep_history_days: int = 180
 
 
 @dataclass
@@ -101,6 +104,8 @@ class Gate:
     admin: str = ""  # the tracker account holder ("" = the first user)
     per_day: int = 5  # most albums sent to Lidarr in 24 hours (0 = no cap)
     per_week: int = 25  # most in 7 days (0 = no cap)
+    size_per_day_gb: float = 15  # nothing more goes once albums grabbed in 24 hours reach this (0 = no budget)
+    size_per_week_gb: float = 60  # likewise for 7 days
     search_timeout_days: int = 14  # give up on an album nothing was found for
     poll_minutes: int = 5  # how often requests sent to Lidarr are followed (and approved ones sent)
     loose_after_upgrade: str = "propose"  # the loose copy once the album is in: propose / remove / keep
@@ -187,6 +192,9 @@ def load(path=None):
     for k in ("per_day", "per_week", "search_timeout_days", "poll_minutes"):
         if not isinstance(getattr(g, k), int) or getattr(g, k) < 0:
             raise ValueError(f"gate.{k} must be a whole number, 0 or more")
+    for k in ("size_per_day_gb", "size_per_week_gb"):
+        if not isinstance(getattr(g, k), (int, float)) or isinstance(getattr(g, k), bool) or getattr(g, k) < 0:
+            raise ValueError(f"gate.{k} must be a number of gigabytes, 0 or more")
     if not isinstance(cfg.web.session_days, int) or cfg.web.session_days < 1:
         raise ValueError("web.session_days must be a whole number, 1 or more")
     for (section, key), env in SECRETS_FROM_ENV.items():
