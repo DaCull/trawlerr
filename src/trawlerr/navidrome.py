@@ -97,6 +97,8 @@ class Navidrome:
                     "name": p.get("name", ""),
                     "owner": p.get("owner", ""),
                     "songs": [e["id"] for e in entries],
+                    # this user's last play of each entry: is the playlist active?
+                    "played": {e["id"]: e["played"] for e in entries if e.get("played")},
                 }
             )
         return out

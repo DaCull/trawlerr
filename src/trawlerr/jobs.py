@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, created REAL NOT NULL, client TEXT, owner TEXT
 );
 CREATE TABLE IF NOT EXISTS jobs_meta (key TEXT PRIMARY KEY, value TEXT);
+-- each fetched file and the Navidrome song it became: looked up on every judging pass
+CREATE TABLE IF NOT EXISTS fetched_paths (path TEXT PRIMARY KEY, navidrome_id TEXT, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
     position INTEGER NOT NULL, request TEXT NOT NULL,
@@ -73,6 +75,8 @@ class Jobs:
                 self.conn.execute("ALTER TABLE items ADD COLUMN ctx TEXT")
             if "owner" not in {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}:  # before 0.14
                 self.conn.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+            # after the columns exist (an older database gets them just above)
+            self.conn.execute("CREATE INDEX IF NOT EXISTS items_state_updated ON items (state, updated)")
             self.conn.commit()
         self.acquirer = acquirer
         self.now = now
@@ -83,9 +87,21 @@ class Jobs:
         self.keep_history_days, self.housekeeping, self.last_prune = 180, [], 0.0
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
         self._stop = threading.Event()
+        if not self._meta("filled_fetched_paths"):  # once, from the history kept before 0.15
+            self._fill_fetched_paths()
+            self._set_meta("filled_fetched_paths", "1")
         if remembered is not None and not self._meta("backfilled_remembered"):
             self._backfill_remembered()
             self._set_meta("backfilled_remembered", "1")  # once is enough: it's for databases before 0.3.5
+
+    def _fill_fetched_paths(self):
+        rows = []
+        for r in self._query("SELECT result, updated FROM items WHERE state = 'fetched' ORDER BY updated"):
+            res = load_ctx(r["result"])
+            if res.get("path"):
+                rows.append((res["path"], res.get("navidrome_id"), r["updated"]))
+        with self.lock, self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO fetched_paths VALUES (?, ?, ?)", rows)  # newest wins
 
     def _meta(self, key):
         rows = self._query("SELECT value FROM jobs_meta WHERE key = ?", (key,))
@@ -232,6 +248,11 @@ class Jobs:
             "UPDATE items SET state = ?, result = ?, ctx = ?, progress = '', updated = ? WHERE id = ?",
             (state, json.dumps(payload), json.dumps(ctx), self.now(), item_id),
         )
+        if state == "fetched" and payload.get("path"):
+            self._exec(
+                "INSERT OR REPLACE INTO fetched_paths VALUES (?, ?, ?)",
+                (payload["path"], payload.get("navidrome_id"), self.now()),
+            )
 
     def decide(self, job_id, position, body):
         """The requester's answer for one track. Raises KeyError (no such track),
@@ -516,12 +537,8 @@ class Jobs:
 
     def song_ids_by_path(self):
         """{file path: Navidrome song ID} for tracks trawlerr fetched (newest wins)."""
-        out = {}
-        for r in self._query("SELECT result FROM items WHERE state = 'fetched' ORDER BY updated"):
-            res = load_ctx(r["result"])
-            if res.get("path") and res.get("navidrome_id"):
-                out[res["path"]] = res["navidrome_id"]
-        return out
+        rows = self._query("SELECT path, navidrome_id FROM fetched_paths WHERE navidrome_id IS NOT NULL")
+        return {r["path"]: r["navidrome_id"] for r in rows}
 
     def shutdown(self):
         self._stop.set()

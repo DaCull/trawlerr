@@ -250,3 +250,22 @@ def test_the_remembered_backfill_runs_once(tmp_path):
     Jobs(db, object(), 1, remembered=Rem(db)).shutdown()  # first start of 0.14 on an old database
     Jobs(db, object(), 1, remembered=Rem(db)).shutdown()  # every start after that
     assert len(calls) == 1
+
+
+def test_fetched_paths_are_kept_in_their_own_table(tmp_path):
+    db = str(tmp_path / "j.db")
+    jobs = Jobs(db, object(), 1)
+    jobs.shutdown()
+    seed(jobs, [("fetched", "{}"), ("fetched", "{}"), ("not_found", "{}")])
+    ids = [r["id"] for r in jobs._query("SELECT id FROM items ORDER BY position")]
+    for i, (path, sid) in zip(ids, (("/dl/a.flac", "n1"), ("/dl/a.flac", "n2"), ("/dl/b.flac", None)), strict=True):
+        jobs._exec(
+            "UPDATE items SET result = ?, updated = ? WHERE id = ?",
+            (json.dumps({"path": path, "navidrome_id": sid}), ids.index(i), i),
+        )
+    jobs._exec("DELETE FROM jobs_meta")
+    jobs = Jobs(db, object(), 1)  # an older database: filled once from the history
+    jobs.shutdown()
+    assert jobs.song_ids_by_path() == {"/dl/a.flac": "n2"}  # the newest fetch of a path wins; misses don't count
+    plan = jobs._query("EXPLAIN QUERY PLAN SELECT * FROM items WHERE state = 'fetched' AND updated >= 0")
+    assert any("items_state_updated" in r["detail"] for r in plan)

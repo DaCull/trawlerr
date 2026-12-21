@@ -52,7 +52,7 @@ queue_wait_max_s = 604800            # the longest a request may ask for (7 days
 [lifecycle]
 signals_every_s = 3600               # how often stars, ratings, plays and playlists are read from Navidrome
 loose_library = "Loose tracks"       # the Navidrome library over the loose store (the only one removed from)
-read_libraries = []                  # libraries signals are read from ([] = all)
+read_libraries = []                  # libraries signals are read from ([] = the judged ones)
 judge_libraries = ["Loose tracks"]   # libraries whose tracks are judged and reported
 playlist_active_days = 30            # a playlist with a play this recent protects its tracks
 combine = { upgrade = "any", keep = "any", purge = "all" }   # how users' verdicts add up: any / all / never

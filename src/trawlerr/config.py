@@ -74,7 +74,7 @@ class Lifecycle:
 
     signals_every_s: int = 3600  # how often stars, ratings, plays and playlists are read
     loose_library: str = "Loose tracks"  # the Navidrome library over the loose store
-    read_libraries: list = field(default_factory=list)  # libraries signals are read from ([] = all)
+    read_libraries: list = field(default_factory=list)  # libraries signals are read from ([] = the judged ones)
     judge_libraries: list = field(default_factory=lambda: ["Loose tracks"])  # judged and reported
     playlist_active_days: int = 30  # a playlist with a play this recent is active
     combine: dict = field(default_factory=dict)  # per verdict: any / all / never (defaults in policy.py)

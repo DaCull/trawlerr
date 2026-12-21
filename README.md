@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.14, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.15, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -113,8 +113,12 @@ The default rules, in order: starred or rated 4+: upgrade; rated 1: block; rated
 2: purge (no block); played 5+ times: upgrade; in a playlist played lately, or
 played at all: keep; never played in 60 days: purge. `trawlerr cleanup --policy` shows what's in effect.
 
-**Libraries**: signals are read from `read_libraries` (all by default) and tracks
-in `judge_libraries` (the loose library by default) are judged. A name matches the
+**Libraries**: tracks in `judge_libraries` (the loose library by default) are
+judged, and each user's signals are read from those libraries, or from
+`read_libraries` if it names others. A playlist's activity comes from its own
+entries' last plays, so the main library isn't read per user; its songs are only
+skimmed once per round (when the tracker gate is in use), to find an upgraded
+album's copy of a loose track. A name matches the
 library spelt exactly so, else the only one differing just in capitals ("Loose
 tracks" finds "Loose Tracks"); if several differ only in capitals ("music" and
 "MUSIC"), spell it exactly: the report flags names that match none or several. Only loose tracks

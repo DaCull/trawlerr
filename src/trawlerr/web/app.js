@@ -788,7 +788,7 @@ function settingsForm(rows, meta, users, rf, risks = []) {
         row.kind === "user" ? (o || `The first user (${users[0] || "?"})`) : (CHOICE_TEXT[row.key]?.[o] || o))));
       read = () => control.value;
     } else if (row.kind === "list") {
-      control = h("input", { class: "in", value: row.value.join(", "), placeholder: row.key === "read_libraries" ? "all libraries" : "" });
+      control = h("input", { class: "in", value: row.value.join(", "), placeholder: row.key === "read_libraries" ? "the judged libraries" : "" });
       read = () => control.value.split(",").map((x) => x.trim()).filter(Boolean);
     } else if (row.kind === "rules") {
       const ed = rulesEditor(row, rf, () => refresh());
@@ -848,7 +848,7 @@ function problemBanner(problems) {
 const LIFECYCLE_META = {
   signals_every_s: { label: "Read Navidrome's signals every (seconds)", help: "Stars, ratings, plays and playlists. 300 or more." },
   playlist_active_days: { label: "A playlist is active for (days)", help: "After the last play of anything in it." },
-  read_libraries: { label: "Libraries signals are read from", help: "Names, separated by commas. Empty: all of them." },
+  read_libraries: { label: "Libraries signals are read from", help: "Names, separated by commas. Empty: just the judged ones (other libraries are only skimmed once per round, for album upgrades)." },
   judge_libraries: { label: "Libraries judged and reported", help: "Only loose tracks are ever removed." },
   combine: { label: "With several users", help: "When a verdict holds for the track as a whole." },
   rules: { label: "Rules", help: "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. Users with rules of their own in trawlerr.toml keep those." },
