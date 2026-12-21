@@ -223,6 +223,24 @@ class MusefsLibrary:
         finally:
             conn.close()
 
+    def set_mbid(self, path, mbid):
+        """Give a loose track its MusicBrainz recording ID, and nothing else: musefs
+        builds the view's folders from the other tags, and moving the file there
+        would make it a new song to Navidrome (losing its plays, stars, playlists)."""
+        from musefs_common import paths, store
+
+        with _register_lock:
+            conn = store.connect(self.loose_db)
+            try:
+                store.check_schema_version(conn)
+                tid = store.track_id_for_path(conn, paths.realpath_key(path))
+                if tid is None:
+                    raise RuntimeError(f"{path} isn't in the loose library")
+                store.merge_tags(conn, tid, [(MBID_KEYS[0], mbid)], list(MBID_KEYS[1:]))
+                conn.commit()
+            finally:
+                conn.close()
+
     # -- removing a rejected file ----------------------------------------------
     def unregister(self, path, keep_dir=None):
         """Forget a fetched file and delete it: the requester said it's the wrong one.

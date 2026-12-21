@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.7, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.8, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -190,17 +190,24 @@ trawlerr serves a web UI on the same port as its API (7979): open
 `http://<trawlerr's address>:7979/`. It follows the layout of the *arr apps
 (Lidarr, Sonarr): a sidebar of sections, a top bar with **Add New**.
 
-Pages so far: **Queue** (what trawlerr is working on or waiting for), **History**
+Pages: **Queue** (what trawlerr is working on or waiting for), **History**
 (finished tracks, filterable), **Wanted → Review** (tracks held for you: fetch the
 best file, pick another, try a different MusicBrainz recording, or cancel),
 **Wanted → Albums** (the tracker gate: approve, reject, or approve the studio
-alternative to a live or compilation pick; one at a time or ticked in bulk),
-**Library → Cleanup** (the lifecycle report: tick tracks to purge, superseded
-loose copies and duplicates, and remove them after a confirmation; read
-Navidrome's signals now) and **System → Status** (whether slskd, Navidrome,
-Lidarr and MusicBrainz answer, the background tasks with **Run now**, and the
-version). The other pages say which command does the same job until they're
-built. Album decisions made in the page are recorded under the signed-in name.
+alternative to a live or compilation pick; one at a time or ticked in bulk;
+approved albums waiting for room under the caps say so), **Library → Loose
+Tracks** (every loose track with its signals and lifecycle status, filterable;
+**Find on MusicBrainz** attaches the right recording to a track nobody could
+identify, writing only its MusicBrainz ID so Navidrome keeps the song, its plays
+and playlists, and the album request follows), **Library → Cleanup** (the
+lifecycle report: tick tracks to purge, superseded loose copies and duplicates,
+and remove them after a confirmation; read Navidrome's signals now),
+**Library → Blocks** (per-user blocks, with Unblock), **Settings → General,
+Lifecycle, Gate** (the settings in effect, read-only, with the lifecycle rules
+as a matrix; keys are only shown as set or not) and **System → Status** (whether
+slskd, Navidrome, Lidarr and MusicBrainz answer, the background tasks with
+**Run now**, and the version). Album decisions made in the page are recorded
+under the signed-in name.
 
 Sign in with a username and password. Set them on the server (the password is
 stored hashed in trawlerr's database, never in the config):
@@ -240,6 +247,10 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 | `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
 | `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). |
+| `GET /api/v1/library/loose/tracks` | Every loose track with its lifecycle `status` (kept, upgrade, purge, undecided, unjudged, duplicate) and each user's `signals` (plays, rating, starred). |
+| `POST /api/v1/library/loose/tracks/{id}` | Body `{"mbid": "<recording ID>"}`: attach that MusicBrainz recording to the loose track (only its recording ID tag is written). |
+| `POST /api/v1/lifecycle/blocks` | Body `{"action": "unblock", "user", "artist", "title"}`: lift one block (a song still rated into a block is blocked again at the next judging). |
+| `GET /api/v1/system/settings` | The settings in effect (keys only as true/false), the lifecycle policy and the admin. |
 | `GET /api/v1/queue` | Tracks not yet finished, oldest first, each with `job`, `client`, `user` and `updated`. |
 | `GET /api/v1/history?before=&limit=` | Finished tracks, newest first (`before` is an `updated` time, for paging). |
 | `GET /api/v1/system/status` | `health` (each service: `name`, `state` ok/warn/error/off, `detail`), `tasks` (`name`, `every_s`, `last`, `next`, `enabled`, `running`) and `about`. |

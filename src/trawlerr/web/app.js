@@ -83,7 +83,7 @@ const NAV = [
   { key: "settings", title: "Settings", items: [["general", "General"], ["lifecycle", "Lifecycle"], ["gate", "Gate"]] },
   { key: "system", title: "System", items: [["status", "Status"]] },
 ];
-const PAGES = { queue: pageQueue, history: pageHistory, status: pageStatus, albums: pageAlbums, review: pageReview, cleanup: pageCleanup };
+const PAGES = { queue: pageQueue, history: pageHistory, status: pageStatus, albums: pageAlbums, review: pageReview, cleanup: pageCleanup, loose: pageLoose, blocks: pageBlocks, general: pageGeneral, lifecycle: pageLifecycle, gate: pageGate };
 let me = null;
 let badges = {};
 let timer = null;
@@ -494,7 +494,9 @@ async function pageCleanup() {
     body.append(h("h2", {}, "Worth the whole album"),
       cleanupTable([["Track", "34%"], ["Why", "34%"], ["Album request", "32%"]],
         r.upgrade.map((t) => row(t, false, nameCell(t), why(t),
-          t.album?.id ? h("a", { href: "#/wanted/albums" }, `${t.album.title} (${(ALBUM_STATES[t.album.state] || [t.album.state])[0].toLowerCase()})`) : h("span", { class: "dim" }, t.album?.why || "—"))), ""));
+          t.album?.id ? h("a", { href: "#/wanted/albums" }, `${t.album.title} (${(ALBUM_STATES[t.album.state] || [t.album.state])[0].toLowerCase()})`)
+            : t.path && !t.mbid ? h("div", { class: "two" }, h("span", { class: "sub" }, "Not identified on MusicBrainz"), h("button", { class: "btn small outline", onclick: () => findOnMusicBrainz(t, render) }, "Find on MusicBrainz"))
+            : h("span", { class: "dim" }, t.album?.why || "—"))), ""));
   }
   if (r.unjudged.length) {
     body.append(h("details", { class: "more" }, h("summary", {}, `${r.unjudged.length} track${r.unjudged.length === 1 ? "" : "s"} couldn't be judged`),
@@ -512,14 +514,197 @@ async function pageCleanup() {
   ];
 }
 
-// -- not built yet ----------------------------------------------------------------------------
-const MEANWHILE = {
-  loose: "trawlerr cleanup --json",
-  blocks: "the blocks API: /api/v1/lifecycle/blocks",
-  general: "the config file, trawlerr.toml",
-  lifecycle: "trawlerr cleanup --policy",
-  gate: "the [gate] section of trawlerr.toml",
+// -- finding a recording on MusicBrainz -----------------------------------------------------------
+function findOnMusicBrainz(t, done) {
+  const artist = h("input", { class: "in", value: t.artist || "", "aria-label": "Artist" });
+  const title = h("input", { class: "in", value: t.title || "", "aria-label": "Title" });
+  const results = h("div", { class: "recs" }, h("p", { class: "note" }, "Search, then pick the recording this file is."));
+  async function search(e) {
+    e?.preventDefault();
+    results.replaceChildren(h("p", { class: "note" }, "Searching MusicBrainz…"));
+    try {
+      const q = new URLSearchParams({ artist: artist.value, title: title.value, limit: "10" });
+      const { recordings } = await api(`/api/v1/recordings?${q}`);
+      results.replaceChildren(...(recordings.length ? recordings.map((r) => h("div", { class: "r" },
+        h("div", { class: "two grow" }, h("span", {}, `${r.artist} - ${r.title}`),
+          h("span", { class: "sub" }, [r.album, r.disambiguation || r.version, r.date, r.length ? mmss(r.length) : ""].filter(Boolean).join(" · "))),
+        h("button", { class: "btn small primary", type: "button", onclick: () => attach(r) }, "This one"))) : [h("p", { class: "note" }, "Nothing found. Try other words: a shorter title, or the artist alone.")]));
+    } catch (err) { results.replaceChildren(h("p", { class: "err" }, err.message)); }
+  }
+  async function attach(r) {
+    try {
+      await api(`/api/v1/library/loose/tracks/${t.id}`, { method: "POST", body: { mbid: r.mbid } });
+      dlg.close();
+      toast(`${t.title}: now ${r.artist} - ${r.title}. Its album request follows shortly.`);
+      api("/api/v1/system/tasks/signals", { method: "POST" }).catch(() => {}); // judge again, so the gate sees it
+      done?.();
+    } catch (err) { toast(`Not attached: ${err.message}`, true); }
+  }
+  const dlg = h("dialog", { class: "wide" }, h("form", { onsubmit: search },
+    h("h2", {}, "Find on MusicBrainz"),
+    h("p", { class: "note" }, `For the loose file “${t.title}” by ${t.artist || "?"}. Only its MusicBrainz ID is written: its name, plays, stars and playlists stay.`),
+    h("div", { class: "pair" }, h("label", { class: "field" }, "Artist", artist), h("label", { class: "field" }, "Title", title)),
+    h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, "Search"), h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Close")),
+    results));
+  dlg.addEventListener("close", () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  search();
+}
+
+// -- loose tracks ------------------------------------------------------------------------------------
+const LOOSE_STATUS = {
+  kept: ["Kept", "ok"], upgrade: ["Worth the album", "info"], purge: ["To purge", "warn"], undecided: ["No verdict", "off"],
+  unjudged: ["Not judged", "off"], duplicate: ["Duplicate", "warn"],
 };
+let looseFilter = "", looseText = "";
+function signalCell(t) {
+  const entries = Object.entries(t.signals || {});
+  if (!entries.length) return h("span", { class: "dim" }, t.why || "—");
+  return h("div", { class: "two" }, entries.map(([u, s]) => h("span", { class: "sub" },
+    `${u}: ${s.plays} play${s.plays === 1 ? "" : "s"}${s.rating ? ` · ${"★".repeat(s.rating)}` : ""}${s.starred ? " · starred" : ""}`)));
+}
+async function pageLoose() {
+  const { tracks } = await api("/api/v1/library/loose/tracks");
+  const words = looseText.toLowerCase();
+  const shown = tracks.filter((t) => (!looseFilter || (looseFilter === "unidentified" ? !t.mbid : t.status === looseFilter))
+    && (!words || `${t.title} ${t.artist}`.toLowerCase().includes(words)));
+  shown.sort((a, b) => (b.added || 0) - (a.added || 0) || a.artist.localeCompare(b.artist));
+  const rows = shown.slice(0, 500).map((t) => {
+    const [label, tone] = LOOSE_STATUS[t.status] || [t.status, "off"];
+    return h("tr", {},
+      h("td", {}, nameCell(t)),
+      h("td", {}, t.mbid ? h("span", { class: "dim", title: t.mbid }, "Identified")
+        : h("button", { class: "btn small outline", onclick: () => findOnMusicBrainz(t, render) }, "Find on MusicBrainz")),
+      h("td", {}, signalCell(t)),
+      h("td", {}, h("span", { class: `state ${tone}` }, label)),
+      h("td", {}, h("span", { class: "dim" }, t.added ? new Date(t.added * 1000).toLocaleDateString() : "—")));
+  });
+  const counts = {};
+  for (const t of tracks) counts[t.status] = (counts[t.status] || 0) + 1;
+  const unidentified = tracks.filter((t) => !t.mbid).length;
+  const filter = h("select", { class: "btn", "aria-label": "Show", onchange: (e) => { looseFilter = e.target.value; render(); } },
+    [["", `Everything (${tracks.length})`], ...Object.entries(LOOSE_STATUS).filter(([k]) => counts[k]).map(([k, [l]]) => [k, `${l} (${counts[k]})`]), ["unidentified", `Not on MusicBrainz (${unidentified})`]]
+      .map(([v, l]) => h("option", { value: v, selected: v === looseFilter }, `Show: ${l}`)));
+  const search = h("input", { class: "in search", type: "search", placeholder: "Filter by title or artist", value: looseText, "aria-label": "Filter" });
+  search.addEventListener("change", () => { looseText = search.value; render(); });
+  return [
+    head("Loose Tracks", "Single tracks fetched for playlists and bots", search, filter),
+    table([["Track", "30%"], ["MusicBrainz", "16%"], ["Signals", "26%"], ["Status", "14%"], ["Added", "14%"]], rows, "No loose tracks match."),
+    shown.length > 500 ? h("p", { class: "note" }, `Showing 500 of ${shown.length}: narrow it with the filter.`) : null,
+    h("p", { class: "note" }, "Status is what the lifecycle policy makes of each track (Settings → Lifecycle). Tracks not on MusicBrainz can't become album requests until you find their recording."),
+  ];
+}
+
+// -- blocks ----------------------------------------------------------------------------------------------
+async function pageBlocks() {
+  const { blocks } = await api("/api/v1/lifecycle/blocks");
+  async function unblock(b) {
+    const yes = await confirmDialog(`Unblock “${b.title}” for ${b.user}?`,
+      "It can be fetched for them again. If the song is still in Navidrome with the rating that blocked it, it's blocked again at the next judging: change the rating there instead.", "Unblock");
+    if (!yes) return;
+    try { await api("/api/v1/lifecycle/blocks", { method: "POST", body: { action: "unblock", user: b.user, artist: b.artist, title: b.title } }); toast("Unblocked"); }
+    catch (e) { toast(`Not unblocked: ${e.message}`, true); }
+    render();
+  }
+  const rows = blocks.map((b) => h("tr", {},
+    h("td", {}, h("div", { class: "two" }, h("span", { class: "main" }, b.title), h("span", { class: "sub" }, b.artist))),
+    h("td", {}, b.user), h("td", {}, b.rule || "—"), h("td", {}, h("span", { class: "dim" }, clock(b.at))),
+    h("td", {}, h("button", { class: "btn small", onclick: () => unblock(b) }, "Unblock"))));
+  return [
+    head("Blocks", "Songs a user never wants fetched again", h("button", { class: "btn", onclick: render }, "Refresh")),
+    table([["Track", "36%"], ["For", "14%"], ["Because", "24%"], ["Since", "14%"], ["", "12%"]], rows, "Nobody has blocked anything."),
+    h("p", { class: "note" }, "A block is per user: other users can still get the song. Bots leave a blocked song out of that user's playlists. Blocks come from the lifecycle rules (by default a 1-star rating) and lift when the rating changes."),
+  ];
+}
+
+// -- settings (read-only) -----------------------------------------------------------------------------------
+let settingsCache = null;
+async function settings() {
+  settingsCache = await api("/api/v1/system/settings");
+  return settingsCache;
+}
+function show(v) {
+  if (v === true) return h("span", { class: "state ok" }, "yes");
+  if (v === false) return h("span", { class: "state off" }, "no");
+  if (v === null || v === undefined || v === "") return h("span", { class: "dim" }, "—");
+  if (Array.isArray(v)) return v.length ? v.join(", ") : h("span", { class: "dim" }, "none");
+  if (typeof v === "object") return Object.entries(v).map(([k, x]) => `${k}: ${x}`).join(" · ");
+  return String(v);
+}
+function kv(title, values, labels = {}, keys = null) {
+  const rows = Object.entries(values).filter(([k]) => !keys || keys.includes(k)).map(([k, v]) => {
+    const isKey = k.endsWith("api_key");
+    return h("tr", {}, h("th", { scope: "row" }, labels[k] || k), h("td", {}, isKey ? h("span", { class: v ? "state ok" : "state bad" }, v ? "set (hidden)" : "not set") : show(v)));
+  });
+  return [h("h2", {}, title), h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, rows)))];
+}
+const READONLY = () => h("div", { class: "banner info" }, "Read-only for now: settings live in trawlerr.toml (see the README). Change them there and restart trawlerr.");
+
+async function pageGeneral() {
+  const s = await settings();
+  const users = s.users.length ? s.users.map((u) => h("tr", {}, h("th", { scope: "row" }, u.name), h("td", {}, h("span", { class: u.navidrome_api_key ? "state ok" : "state bad" }, u.navidrome_api_key ? "set (hidden)" : "not set")), h("td", {}, u.own_rules ? "their own rules" : "the default rules")))
+    : [h("tr", {}, h("td", { colspan: 3, class: "empty" }, "None listed: the owner of the Navidrome key is the only user."))];
+  return [
+    head("General", "Connections and how tracks are fetched"),
+    READONLY(),
+    h("h2", {}, "Users"),
+    h("div", { class: "box" }, h("table", { class: "t" }, h("thead", {}, h("tr", {}, ["User", "Navidrome API key", "Lifecycle"].map((c) => h("th", { scope: "col" }, c)))), h("tbody", {}, users))),
+    kv("slskd (Soulseek)", s.slskd), kv("Navidrome", s.navidrome), kv("Library", s.library), kv("MusicBrainz", s.musicbrainz),
+    kv("Fetching", s.acquire), kv("Server", s.server), kv("Web UI", s.web),
+  ];
+}
+
+const COND_LABEL = {
+  starred: "Starred", rating_min: "Rating ≥", rating_max: "Rating ≤", unrated: "Unrated", plays_min: "Plays ≥", plays_max: "Plays ≤",
+  never_played: "Never played", days_added_min: "Days in library ≥", days_added_max: "Days in library ≤", days_since_played_min: "Days since played ≥", in_playlist: "In playlist",
+};
+function matrix(rules, conditions) {
+  const used = Object.keys(conditions).filter((c) => rules.some((r) => c in r.when));
+  return h("div", { class: "box" }, h("table", { class: "t matrix" },
+    h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "#"), h("th", { scope: "col" }, "Rule"), used.map((c) => h("th", { scope: "col", title: conditions[c] }, COND_LABEL[c] || c)), h("th", { scope: "col" }, "Then"))),
+    h("tbody", {}, rules.map((r, i) => h("tr", {}, h("td", { class: "dim" }, String(i + 1)), h("th", { scope: "row" }, r.name),
+      used.map((c) => h("td", { class: c in r.when ? "" : "dim" }, c in r.when ? show(r.when[c]) : "·")),
+      h("td", {}, h("span", { class: `verdict ${r.then}` }, r.then)))))));
+}
+async function pageLifecycle() {
+  const s = await settings();
+  const p = s.policy, d = p.default;
+  const combineRows = Object.entries(d.combine).map(([v, how]) => h("tr", {}, h("th", { scope: "row" }, h("span", { class: `verdict ${v}` }, v)),
+    h("td", {}, { any: "when any user's rules say so", all: "only when every user's rules say so", never: "never" }[how] || how)));
+  return [
+    head("Lifecycle", "How each loose track is judged from Navidrome's signals"),
+    READONLY(),
+    h("p", { class: "note" }, "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. Libraries: read ", show(p.libraries.read), ", judged ", show(p.libraries.judged), ", removable ", show(p.libraries.removable), `. A playlist counts as active when something in it was played in the last ${d.playlist_active_days} days.`),
+    h("h2", {}, "Rules"), matrix(d.rules, d.conditions),
+    Object.entries(p.users || {}).map(([u, rules]) => [h("h2", {}, `${u}'s own rules`), matrix(rules, d.conditions)]),
+    h("h2", {}, "Several users"),
+    h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, combineRows))),
+    h("details", { class: "more" }, h("summary", {}, "What the conditions mean"),
+      h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, Object.entries(d.conditions).map(([c, what]) => h("tr", {}, h("th", { scope: "row" }, COND_LABEL[c] || c), h("td", {}, h("code", {}, c), " ", what))))))),
+  ];
+}
+async function pageGate() {
+  const s = await settings();
+  const g = s.gate;
+  const labels = {
+    hold: "Which requests wait for approval", hold_flagged: "Live and compilation picks always wait", per_day: "Albums a day", per_week: "Albums a week",
+    loose_after_upgrade: "Loose copy after an upgrade", poll_minutes: "Follow Lidarr every (minutes)", search_timeout_days: "Give up searching after (days)", admin: "Admin (tracker account holder)",
+  };
+  const hold = { all: "all (every request waits for the admin)", others: "others (only other users' requests wait)", none: "none (nothing waits, within the caps)" };
+  const after = { propose: "propose it in Cleanup", remove: "remove it automatically", keep: "keep it" };
+  const shown = { ...g, hold: hold[g.hold] || g.hold, loose_after_upgrade: after[g.loose_after_upgrade] || g.loose_after_upgrade, admin: s.admin || g.admin, per_day: g.per_day || "no cap", per_week: g.per_week || "no cap" };
+  return [
+    head("Gate", "Album upgrades on the private-tracker account"),
+    READONLY(),
+    h("div", { class: "banner" }, "Album requests download on the admin's private-tracker account. Keep approvals on unless you're sure: trackers forbid account sharing and count ratio."),
+    kv("Tracker gate", shown, labels, Object.keys(labels)),
+    kv("Lidarr", s.lidarr),
+  ];
+}
+
+// -- not built yet ----------------------------------------------------------------------------
+const MEANWHILE = {};
 async function pageSoon(current) {
   const title = NAV.flatMap((n) => n.items).find(([k]) => k === current.page)?.[1] || "Not found";
   return [

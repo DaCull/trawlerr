@@ -158,9 +158,12 @@ def test_caps(gate):
     g.run([upgrade("/dl/1", "rec-1"), upgrade("/dl/2", "rec-2")])
     states = sorted(r["state"] for r in g.requests())
     assert states == ["approved", "searching"] and g.room() == 0
+    waiting = g.requests(("approved",))[0]
+    assert waiting["note"] == "waiting for room under the caps (1 a day and 2 a week)"  # says why
     clock[0] += DAY + 1
     g.dispatch()
     assert sorted(r["state"] for r in g.requests()) == ["searching", "searching"] and g.room() == 0  # week: 2
+    assert g.get(waiting["id"])["note"] is None  # sent: the note goes
     cfg.gate.per_day = cfg.gate.per_week = 0
     assert g.room() is None
 

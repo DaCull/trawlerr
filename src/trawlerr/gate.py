@@ -274,6 +274,7 @@ class Gate:
         for r in self.requests(("approved",)):
             room = self.room()
             if room is not None and room <= 0:
+                self._waiting_for_room()
                 break
             try:
                 self._send(r)
@@ -283,6 +284,15 @@ class Gate:
                 r.update(note=f"Lidarr: {e}")
                 self._save(r)
         return sent
+
+    def _waiting_for_room(self):
+        g = self.cfg.gate
+        caps = " and ".join(c for c in (g.per_day and f"{g.per_day} a day", g.per_week and f"{g.per_week} a week") if c)
+        note = f"waiting for room under the caps ({caps})"
+        for r in self.requests(("approved",)):
+            if r.get("note") != note:
+                r["note"] = note
+                self._save(r)
 
     def _send(self, r):
         album = self.lidarr.album(r["releasegroup"])

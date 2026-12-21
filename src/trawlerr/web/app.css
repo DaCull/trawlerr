@@ -41,7 +41,7 @@ main { flex: 999 1 560px; min-width: 0; padding: 24px 32px; display: flex; flex-
 .head .tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 h2 { margin: 8px 0 0; font-size: 15px; font-weight: 600; }
 .note { margin: 0; color: var(--muted); font-size: 13px; }
-.btn { font-size: 13px; font-weight: 500; border-radius: 6px; padding: 7px 12px; border: 1px solid var(--line-strong); background: var(--raised); color: var(--text); cursor: pointer; min-height: 32px; }
+.btn { white-space: nowrap; font-size: 13px; font-weight: 500; border-radius: 6px; padding: 7px 12px; border: 1px solid var(--line-strong); background: var(--raised); color: var(--text); cursor: pointer; min-height: 32px; }
 .btn:hover { background: var(--hover); }
 .btn:disabled { opacity: .55; cursor: default; }
 .btn.small { padding: 4px 10px; font-size: 12px; min-height: 28px; }
@@ -119,3 +119,18 @@ dialog h2 { margin: 0; font-size: 18px; }
 .counts .n { font-size: 22px; font-weight: 600; }
 .counts .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 details.more summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
+
+/* phase 3: loose tracks, blocks, settings */
+dialog.wide { width: min(680px, 94vw); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 560px) { .pair { grid-template-columns: 1fr; } }
+.recs .r { padding: 8px 0; border-top: 1px solid var(--line-soft); }
+.recs .grow { flex: 1 1 260px; }
+input.in.search { padding: 6px 10px; min-width: 220px; font-size: 13px; }
+.t.kv { min-width: 0; }
+.t.kv tbody th { width: 34%; color: var(--muted); font-weight: 500; }
+.t.kv td, .t.kv tbody th { padding: 9px 12px; }
+.t.matrix td, .t.matrix tbody th { padding: 9px 12px; white-space: nowrap; }
+.verdict { font-size: 11px; font-weight: 700; border-radius: 4px; padding: 2px 7px; text-transform: uppercase; letter-spacing: .03em; color: var(--bg); background: var(--line-strong); }
+.verdict.upgrade { background: var(--info); } .verdict.keep { background: var(--accent); } .verdict.purge { background: var(--warn); }
+.verdict.block { background: var(--danger); } .verdict.none { background: var(--line-strong); color: var(--text); }

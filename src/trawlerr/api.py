@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, status, web
 from .jobs import Conflict
+from .lifecycle import track_id
 
 log = logging.getLogger("trawlerr")
 
@@ -130,6 +131,33 @@ def make_handler(app):
                     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                         raise ValueError('expected {"remove": ["<track id>", ...]} from the cleanup report')
                     return self._send(200, app.lifecycle.remove(ids))
+                if method == "GET" and path == "/api/v1/library/loose/tracks":
+                    report = app.lifecycle.decide(every=True)
+                    tracks = [t for t in report.get("tracks", []) if t.get("path")]
+                    if "note" in report:  # no signals yet: the store's list, unjudged
+                        tracks = [
+                            {**t, "id": track_id(t["path"]), "status": "unjudged", "why": report["note"]}
+                            for t in app.library.loose_tracks()
+                        ]
+                    return self._send(200, {"tracks": tracks, "signals_read": report.get("signals_read")})
+                m = re.fullmatch(r"/api/v1/library/loose/tracks/([0-9a-f]+)", path)
+                if method == "POST" and m:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(min(length, 10_000)) or b"{}")
+                    try:
+                        return self._send(200, app.identify(m.group(1), body.get("mbid")))
+                    except KeyError:
+                        return self._send(404, {"error": "no such loose track"})
+                if method == "POST" and path == "/api/v1/lifecycle/blocks":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(min(length, 10_000)) or b"{}")
+                    if body.get("action") != "unblock" or not all(body.get(k) for k in ("user", "artist", "title")):
+                        raise ValueError('expected {"action": "unblock", "user", "artist", "title"}')
+                    if not app.lifecycle.unblock(body["user"], body["artist"], body["title"]):
+                        return self._send(404, {"error": "no such block"})
+                    return self._send(200, {"unblocked": True})
+                if method == "GET" and path == "/api/v1/system/settings":
+                    return self._send(200, app.settings())
                 if method == "GET" and path == "/api/v1/lifecycle/removed":
                     return self._send(200, {"removed": app.lifecycle.removed()})
                 if method == "GET" and path == "/api/v1/albums":
