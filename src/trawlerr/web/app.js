@@ -80,10 +80,10 @@ const NAV = [
   { key: "activity", title: "Activity", items: [["queue", "Queue"], ["history", "History"]] },
   { key: "wanted", title: "Wanted", items: [["review", "Review"], ["albums", "Albums"]] },
   { key: "library", title: "Library", items: [["loose", "Loose Tracks"], ["cleanup", "Cleanup"], ["blocks", "Blocks"]] },
-  { key: "settings", title: "Settings", items: [["general", "General"], ["lifecycle", "Lifecycle"], ["gate", "Gate"]] },
+  { key: "settings", title: "Settings", items: [["general", "General"], ["lifecycle", "Lifecycle"], ["gate", "Gate"], ["security", "Security"]] },
   { key: "system", title: "System", items: [["status", "Status"]] },
 ];
-const PAGES = { queue: pageQueue, history: pageHistory, status: pageStatus, albums: pageAlbums, review: pageReview, cleanup: pageCleanup, loose: pageLoose, blocks: pageBlocks, general: pageGeneral, lifecycle: pageLifecycle, gate: pageGate };
+const PAGES = { queue: pageQueue, history: pageHistory, status: pageStatus, albums: pageAlbums, review: pageReview, cleanup: pageCleanup, loose: pageLoose, blocks: pageBlocks, general: pageGeneral, lifecycle: pageLifecycle, gate: pageGate, security: pageSecurity };
 let me = null;
 let badges = {};
 let timer = null;
@@ -709,6 +709,78 @@ async function pageGate() {
     h("div", { class: "banner" }, "Album requests download on the admin's private-tracker account. Keep approvals on unless you're sure: trackers forbid account sharing and count ratio."),
     kv("Tracker gate", shown, labels, Object.keys(labels)),
     kv("Lidarr", s.lidarr),
+  ];
+}
+
+// -- security: named keys -------------------------------------------------------------------------
+function newKeyDialog(users) {
+  const name = h("input", { class: "in", required: true, maxlength: "40", placeholder: "e.g. reckonerr, phone app", "aria-label": "Name" });
+  const scope = h("select", { class: "in", "aria-label": "Scope" },
+    h("option", { value: "fetch", selected: true }, "Fetch: read, ask for tracks, answer its own reviews"),
+    h("option", { value: "admin" }, "Admin: everything, including approving albums and removing files"));
+  const picks = users.map((u) => h("input", { type: "checkbox", value: u }));
+  const err = h("p", { class: "err", role: "alert" });
+  const form = h("form", { method: "dialog" },
+    h("h2", {}, "New key"),
+    h("label", { class: "field" }, "Name (the client it's for)", name),
+    h("label", { class: "field" }, "Scope", scope),
+    users.length ? h("fieldset", { class: "users" }, h("legend", {}, "Only for these users (none ticked: any user)"),
+      users.map((u, i) => h("label", { class: "check" }, picks[i], u))) : null,
+    err,
+    h("div", { class: "actions" }, h("button", { class: "btn primary", value: "make" }, "Make key"), h("button", { class: "btn", value: "cancel", formnovalidate: true }, "Cancel")));
+  const dlg = h("dialog", { class: "wide" }, form);
+  form.addEventListener("submit", async (e) => {
+    if (e.submitter?.value !== "make") return;
+    e.preventDefault();
+    const chosen = picks.filter((c) => c.checked).map((c) => c.value);
+    try {
+      const out = await api("/api/v1/keys", { method: "POST", body: { name: name.value, scope: scope.value, users: chosen.length ? chosen : null } });
+      const secret = h("input", { class: "in mono", readonly: true, value: out.secret, "aria-label": "The new key" });
+      const copy = h("button", { class: "btn", type: "button", onclick: async () => {
+        try { await navigator.clipboard.writeText(out.secret); copy.textContent = "Copied"; } catch { secret.select(); }
+      } }, "Copy");
+      form.replaceChildren(
+        h("h2", {}, `Key for ${out.key.name}`),
+        h("p", { class: "note" }, "This is the only time it's shown. Put it in the client's config, and in your password manager, now."),
+        h("div", { class: "pair key" }, secret, copy),
+        h("div", { class: "actions" }, h("button", { class: "btn primary", value: "done" }, "Done")));
+      secret.select();
+    } catch (ex) { err.textContent = ex.message; }
+  });
+  dlg.addEventListener("close", () => { dlg.remove(); render(); });
+  document.body.append(dlg);
+  dlg.showModal();
+  name.focus();
+}
+
+async function pageSecurity() {
+  const [{ keys, config: cfgKeys }, s] = await Promise.all([api("/api/v1/keys"), settings()]);
+  const users = (s.users || []).map((u) => u.name);
+  async function revoke(k) {
+    const yes = await confirmDialog(`Revoke the key for ${k.name}?`, "It stops working at once. The client needs a new key to connect again.", "Revoke", true);
+    if (!yes) return;
+    try { await api(`/api/v1/keys/${k.id}`, { method: "POST", body: { action: "revoke" } }); toast(`Revoked: ${k.name}`); }
+    catch (e) { toast(`Not revoked: ${e.message}`, true); }
+    render();
+  }
+  const scopeTag = (sc) => h("span", { class: `verdict ${sc === "admin" ? "block" : "keep"}` }, sc);
+  const rows = [
+    h("tr", {}, h("th", { scope: "row" }, "Admin key ", h("span", { class: "dim" }, "(trawlerr.toml)")), h("td", {}, scopeTag("admin")), h("td", {}, "any"),
+      h("td", {}, h("span", { class: cfgKeys.admin ? "state ok" : "state bad" }, cfgKeys.admin ? "set" : "not set")), h("td", {}, "—"), h("td", {})),
+    h("tr", {}, h("th", { scope: "row" }, "Fetch key ", h("span", { class: "dim" }, "(trawlerr.toml)")), h("td", {}, scopeTag("fetch")), h("td", {}, "any"),
+      h("td", {}, h("span", { class: cfgKeys.fetch ? "state ok" : "state off" }, cfgKeys.fetch ? "set" : "not set")), h("td", {}, "—"), h("td", {})),
+    ...keys.map((k) => h("tr", {},
+      h("th", { scope: "row" }, k.name, " ", h("span", { class: "dim" }, k.id)),
+      h("td", {}, scopeTag(k.scope)),
+      h("td", {}, k.users ? k.users.join(", ") : "any"),
+      h("td", {}, k.revoked ? h("span", { class: "state off" }, `revoked ${clock(k.revoked)}`) : h("span", { class: "state ok" }, `made ${clock(k.created)}`)),
+      h("td", {}, h("span", { class: "dim" }, k.last_used ? clock(k.last_used) : "never")),
+      h("td", {}, k.revoked ? null : h("button", { class: "btn small danger", onclick: () => revoke(k) }, "Revoke")))),
+  ];
+  return [
+    head("Security", "API keys: one per client", h("button", { class: "btn primary", onclick: () => newKeyDialog(users) }, "New key")),
+    table([["Key", "28%"], ["Scope", "10%"], ["Users", "16%"], ["State", "20%"], ["Last used", "14%"], ["", "12%"]], rows, ""),
+    h("p", { class: "note" }, "Give each bot or app its own fetch key: its requests are recorded under the key's name, it can only answer its own requests, and you can revoke it alone. A key limited to some users must name one of them on every request. Keys are stored hashed: a lost key can't be shown again, only replaced."),
   ];
 }
 

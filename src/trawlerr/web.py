@@ -55,10 +55,15 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
     """(name, how): how is "key" (the admin key), "fetch" (the bots' key), "session",
     "local" or "" (nobody)."""
     given = handler.headers.get("X-Api-Key") or (query.get("apikey") or [""])[0]
+    handler.key_rec = None  # a named key's record, for its limits
     if _same(given, app.api_key):
         return "api", "key"
     if _same(given, app.cfg.server.fetch_api_key):
         return "bot", "fetch"
+    rec = app.keys.check(given) if given and getattr(app, "keys", None) else None
+    if rec:
+        handler.key_rec = rec
+        return rec["name"], "key" if rec["scope"] == "admin" else "fetch"
     if not app.cfg.web.enabled:
         return None, ""
     user = app.auth.check(session_token(handler))
@@ -74,7 +79,7 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
 # account, removing files, unblocking, retagging, tasks, settings) needs the admin
 # key or someone signed in.
 FETCH_POSTS = (re.compile(r"/api/v1/requests"), re.compile(r"/api/v1/requests/[0-9a-f]+/tracks/[0-9]+"))
-ADMIN_ONLY_GETS = ("/api/v1/system/settings",)
+ADMIN_ONLY_GETS = ("/api/v1/system/settings", "/api/v1/keys")
 
 
 def fetch_may(method: str, path: str) -> bool:

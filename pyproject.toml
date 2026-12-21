@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trawlerr"
-version = "0.10.0"
+version = "0.11.0"
 description = "Fetches individual tracks from Soulseek (via slskd) for bots and playlists"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -37,7 +37,7 @@ line-length = 120
 
 [tool.mypy]
 # Typed progressively: add a module here once it has full type hints.
-files = ["src/trawlerr/auth.py", "src/trawlerr/status.py", "src/trawlerr/web.py"]
+files = ["src/trawlerr/auth.py", "src/trawlerr/keys.py", "src/trawlerr/status.py", "src/trawlerr/web.py"]
 strict = true
 follow_imports = "silent"
 ignore_missing_imports = true

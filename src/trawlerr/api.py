@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, status, web
 from .jobs import Conflict
+from .keys import may_act_for
 from .lifecycle import track_id
 
 log = logging.getLogger("trawlerr")
@@ -57,6 +58,7 @@ def make_handler(app):
             name, how = web.who(self, app, query)
             if not name:
                 return self._send(401, {"error": "missing or wrong API key, or not signed in"})
+            rec = getattr(self, "key_rec", None)  # a named key: its name is the client, its users the limit
             if how == "fetch" and not web.fetch_may(method, path):
                 return self._send(
                     403, {"error": "the fetch key can't do this: it needs the admin key or a signed-in user"}
@@ -83,6 +85,10 @@ def make_handler(app):
                     return self._send(200, status.badges(app))
                 if method == "POST" and path == "/api/v1/requests":
                     body = self._body(1_000_000)
+                    if rec:
+                        if not may_act_for(rec, body.get("user")):
+                            return self._send(403, {"error": f"this key may only act for {', '.join(rec['users'])}"})
+                        body["client"] = rec["name"]
                     job_id = app.jobs.submit(
                         body.get("tracks") or [],
                         body.get("client"),
@@ -91,6 +97,10 @@ def make_handler(app):
                     )
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)
+                if method == "POST" and m and rec and rec["scope"] == "fetch":
+                    job = app.jobs.get(m.group(1))
+                    if job and job.get("client") != rec["name"]:
+                        return self._send(403, {"error": "this key can only answer requests it made"})
                 if method == "POST" and m:
                     body = self._body(100_000)
                     try:
@@ -106,6 +116,8 @@ def make_handler(app):
                     return self._send(200, job) if job else self._send(404, {"error": "no such request"})
                 if method == "GET" and path == "/api/v1/library/check":
                     q = {k: v[0] for k, v in query.items()}
+                    if not may_act_for(rec, q.get("user")):
+                        return self._send(403, {"error": f"this key may only act for {', '.join(rec['users'])}"})
                     length = float(q["length"]) if q.get("length") else None
                     found = app.check(
                         q.get("artist"),
@@ -134,6 +146,8 @@ def make_handler(app):
                     return self._send(200, app.lifecycle.describe())
                 if method == "GET" and path == "/api/v1/lifecycle/blocks":
                     user = (query.get("user") or [None])[0]
+                    if not may_act_for(rec, user):
+                        return self._send(403, {"error": f"this key may only act for {', '.join(rec['users'])}"})
                     return self._send(200, {"blocks": app.lifecycle.blocks(user)})
                 if method == "POST" and path == "/api/v1/lifecycle/cleanup":
                     body = self._body(100_000)
@@ -164,6 +178,21 @@ def make_handler(app):
                     if not app.lifecycle.unblock(body["user"], body["artist"], body["title"]):
                         return self._send(404, {"error": "no such block"})
                     return self._send(200, {"unblocked": True})
+                if method == "GET" and path == "/api/v1/keys":
+                    cfg_keys = {"admin": bool(app.api_key), "fetch": bool(app.cfg.server.fetch_api_key)}
+                    return self._send(200, {"keys": app.keys.list(), "config": cfg_keys})
+                if method == "POST" and path == "/api/v1/keys":
+                    body = self._body(10_000)
+                    made, secret = app.keys.create(body.get("name"), body.get("scope") or "fetch", body.get("users"))
+                    return self._send(201, {"key": made, "secret": secret})
+                m = re.fullmatch(r"/api/v1/keys/([0-9a-f]+)", path)
+                if method == "POST" and m:
+                    body = self._body(10_000)
+                    if body.get("action") != "revoke":
+                        raise ValueError('expected {"action": "revoke"}')
+                    if not app.keys.revoke(m.group(1)):
+                        return self._send(404, {"error": "no such key, or it's revoked already"})
+                    return self._send(200, app.keys.get(m.group(1)))
                 if method == "GET" and path == "/api/v1/system/settings":
                     return self._send(200, app.settings())
                 if method == "GET" and path == "/api/v1/lifecycle/removed":

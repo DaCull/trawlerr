@@ -347,6 +347,37 @@ def cmd_set_password(cfg, args):
     return 0
 
 
+def cmd_keys(cfg, args):
+    """Named API keys, one per client, here in trawlerr's database."""
+    from .keys import Keys
+
+    keys = Keys(cfg.server.database)
+    if args.add:
+        made, secret = keys.create(args.add, args.scope, args.user or None)
+        print(
+            f"key {made['id']} for {made['name']} ({made['scope']}"
+            + (f", for {', '.join(args.user)}" if args.user else "")
+            + "):"
+        )
+        print(f"  {secret}")
+        print("shown this once: put it in the client's config (and your password manager) now")
+        return 0
+    if args.revoke:
+        if not keys.revoke(args.revoke):
+            sys.exit(f"no live key {args.revoke}")
+        print(f"key {args.revoke} revoked")
+        return 0
+    rows = keys.list()
+    if not rows:
+        print("no named keys (the config's api_key and fetch_api_key still work)")
+    for k in rows:
+        used = time.strftime("%Y-%m-%d %H:%M", time.localtime(k["last_used"])) if k["last_used"] else "never"
+        state = "revoked" if k["revoked"] else f"last used {used}"
+        users = f" for {', '.join(k['users'])}" if k["users"] else ""
+        print(f"  {k['id']}  {k['name']}  {k['scope']}{users}  ({state})")
+    return 0
+
+
 def cmd_check_config(cfg, _args):
     missing = config.problems(cfg)
     for m in missing:
@@ -387,6 +418,11 @@ def main(argv=None):
     p = sub.add_parser("set-password", help="set the web UI's username and password (asks for them)")
     p.add_argument("--username", help="the name to sign in with (default: as before, or admin)")
     p.add_argument("--clear", action="store_true", help="remove the password (no one can sign in)")
+    p = sub.add_parser("keys", help="list, add or revoke named API keys (one per client)")
+    p.add_argument("--add", metavar="NAME", help="make a key for this client (shown once)")
+    p.add_argument("--scope", choices=("fetch", "admin"), default="fetch", help="what it may do (default: fetch)")
+    p.add_argument("--user", action="append", help="limit it to this user (repeat for several)")
+    p.add_argument("--revoke", metavar="ID", help="revoke the key with this ID")
     sub.add_parser("check-config", help="report missing settings")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -397,6 +433,7 @@ def main(argv=None):
         "cleanup": cmd_cleanup,
         "albums": cmd_albums,
         "set-password": cmd_set_password,
+        "keys": cmd_keys,
         "check-config": cmd_check_config,
     }
     return commands[args.cmd](cfg, args) or 0

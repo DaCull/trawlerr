@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.10, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.11, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -251,6 +251,16 @@ Approving albums onto the tracker account, removing files, unblocking, attaching
 recordings, reading signals and running tasks answer `403` to it. Give bots the
 fetch key, so a bot can never get past the tracker gate.
 
+Better still, give each client a **named key** of its own (Settings → Security in
+the web UI, or `trawlerr keys --add NAME [--scope fetch|admin] [--user NAME ...]`).
+A named key's requests are recorded under its name, whatever the request says; a
+fetch-scope one can only answer requests it made; one limited to some users must
+name one of them on every request, check and block lookup; and each can be revoked
+on its own (`trawlerr keys --revoke ID`). Keys are stored hashed and shown once,
+when made. `GET /api/v1/keys`, `POST /api/v1/keys` (`{"name", "scope"?, "users"?}`,
+answers with the key) and `POST /api/v1/keys/{id}` (`{"action": "revoke"}`) are for
+admins. The two keys in the config keep working beside named keys.
+
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/v1/health` | `{"status": "ok", "version": ...}` |
@@ -289,6 +299,7 @@ trawlerr get --review "The Example Band - Night Drive"   # choose the file yours
 trawlerr cleanup                                 # what the lifecycle policy makes of tracks
 trawlerr albums                                  # album upgrades waiting at the tracker gate
 trawlerr set-password                            # for the web UI
+trawlerr keys --add reckonerr                    # a named key for one client (shown once)
 trawlerr check-config
 ```
 

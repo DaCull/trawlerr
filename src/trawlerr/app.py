@@ -6,6 +6,7 @@ from .acquire import Acquirer
 from .auth import Auth
 from .gate import Gate
 from .jobs import Jobs
+from .keys import Keys
 from .library import make_library
 from .lidarr import Lidarr
 from .lifecycle import Lifecycle
@@ -55,6 +56,7 @@ class App:
         )
         self.gate.lifecycle, self.lifecycle.gate = self.lifecycle, self.gate
         self.auth = Auth(cfg.server.database, cfg.web.session_days)
+        self.keys = Keys(cfg.server.database)
         self.acquirer.blocked = self.lifecycle.blocked
 
     def recordings(self, artist, title, limit=10, album=None):
