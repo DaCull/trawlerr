@@ -5,7 +5,8 @@
 [server]
 host = "0.0.0.0"
 port = 7979
-api_key = ""                         # clients send it as X-Api-Key; 16+ characters (openssl rand -hex 24)
+api_key = ""                         # the admin key, sent as X-Api-Key; 16+ characters (openssl rand -hex 24)
+fetch_api_key = ""                   # for bots (reckonerr): read, ask for tracks, answer reviews; nothing else
 database = "/config/trawlerr.db"     # jobs and results
 
 [web]

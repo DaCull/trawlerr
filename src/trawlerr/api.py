@@ -57,6 +57,10 @@ def make_handler(app):
             name, how = web.who(self, app, query)
             if not name:
                 return self._send(401, {"error": "missing or wrong API key, or not signed in"})
+            if how == "fetch" and not web.fetch_may(method, path):
+                return self._send(
+                    403, {"error": "the fetch key can't do this: it needs the admin key or a signed-in user"}
+                )
             if method == "POST" and how in ("session", "local") and self.headers.get(web.CSRF_HEADER) != "1":
                 return self._send(403, {"error": f"changes from the web UI need the {web.CSRF_HEADER} header"})
             try:
