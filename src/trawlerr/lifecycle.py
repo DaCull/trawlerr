@@ -39,9 +39,11 @@ CREATE TABLE IF NOT EXISTS nd_user_songs (
     PRIMARY KEY (user, song_id)
 );
 CREATE TABLE IF NOT EXISTS nd_playlist_songs (
-    user TEXT NOT NULL, playlist_id TEXT NOT NULL, playlist TEXT, song_id TEXT NOT NULL
+    user TEXT NOT NULL, playlist_id TEXT NOT NULL, playlist TEXT, song_id TEXT NOT NULL, played REAL
 );
 CREATE INDEX IF NOT EXISTS nd_playlist_song ON nd_playlist_songs (song_id);
+CREATE INDEX IF NOT EXISTS nd_song_library ON nd_songs (library);
+CREATE INDEX IF NOT EXISTS nd_user_song ON nd_user_songs (song_id);
 CREATE TABLE IF NOT EXISTS nd_sync (
     user TEXT PRIMARY KEY, at REAL NOT NULL, songs INTEGER, playlists INTEGER, libraries TEXT, error TEXT
 );
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS blocks (
     user TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, mbid TEXT, rule TEXT, at REAL NOT NULL,
     song_id TEXT, aliases TEXT, PRIMARY KEY (user, artist, title)
 );
+CREATE INDEX IF NOT EXISTS block_title ON blocks (user, title);
 """
 
 DAY = 86400
@@ -104,6 +107,9 @@ class Lifecycle:
             self.conn.executescript(SCHEMA)
             if "aliases" not in {r[1] for r in self.conn.execute("PRAGMA table_info(blocks)")}:  # 0.4.x
                 self.conn.execute("ALTER TABLE blocks ADD COLUMN aliases TEXT")
+            if "played" not in {r[1] for r in self.conn.execute("PRAGMA table_info(nd_playlist_songs)")}:  # < 0.15
+                self.conn.execute("ALTER TABLE nd_playlist_songs ADD COLUMN played REAL")
+            self.conn.commit()
 
     # -- policy ---------------------------------------------------------------------
     def policy(self, user=None):
@@ -138,7 +144,13 @@ class Lifecycle:
         """Read every user's signals now, then judge (keeping blocks current).
         Returns {user: summary or error}."""
         out = {}
-        wanted = self.cfg.lifecycle.read_libraries
+        lc = self.cfg.lifecycle
+        # what's judged is all that needs reading (a playlist's activity comes from its own
+        # entries), unless read_libraries names more
+        wanted = lc.read_libraries or [*lc.judge_libraries, lc.loose_library]
+        # the other libraries' songs (not anyone's signals for them) are only needed to
+        # find an upgraded album's copy of a loose track: read once, by the first user
+        reference_needed = self.gate is not None
         for name, nav in self.users():
             started = self.now()
             try:
@@ -147,8 +159,11 @@ class Lifecycle:
                 libs = nav.libraries()
                 seen = [lib["name"] for lib in libs]
                 read = {resolve(n, seen) for n in wanted}
+                reference = []
                 for lib in libs:
-                    if wanted and lib["name"] not in read:
+                    if lib["name"] not in read:
+                        if reference_needed:
+                            reference += [(s, lib["name"]) for s in nav.songs(lib["id"])]
                         continue
                     for s in nav.songs(lib["id"]):
                         songs.append((s, lib["name"]))
@@ -156,7 +171,8 @@ class Lifecycle:
                         if plays or rating or starred:
                             user_rows.append((name, s["id"], plays, when(s.get("played")), rating, when(starred)))
                 playlists = nav.playlists()
-                self._store(name, started, songs, user_rows, playlists, seen)
+                self._store(name, started, songs + reference, user_rows, playlists, seen)
+                reference_needed = False  # read; the next users skip it
                 out[name] = {"songs": len(songs), "with_signals": len(user_rows), "playlists": len(playlists)}
             except Exception as e:  # noqa: BLE001 - one user's failure doesn't stop the others
                 log.warning("reading %s's Navidrome signals failed: %s", name or "the owner", e)
@@ -202,8 +218,12 @@ class Lifecycle:
             self.conn.executemany("INSERT INTO nd_user_songs VALUES (?, ?, ?, ?, ?, ?)", user_rows)
             self.conn.execute("DELETE FROM nd_playlist_songs WHERE user = ?", (user,))
             self.conn.executemany(
-                "INSERT INTO nd_playlist_songs VALUES (?, ?, ?, ?)",
-                [(user, p["id"], p["name"], sid) for p in playlists for sid in p["songs"]],
+                "INSERT INTO nd_playlist_songs VALUES (?, ?, ?, ?, ?)",
+                [
+                    (user, p["id"], p["name"], sid, when((p.get("played") or {}).get(sid)))
+                    for p in playlists
+                    for sid in p["songs"]
+                ],
             )
             # songs gone from Navidrome (not seen by any sync in two rounds)
             self.conn.execute(
@@ -246,27 +266,48 @@ class Lifecycle:
         self._stop.set()
 
     # -- the tracks being judged ---------------------------------------------------
-    def _snapshot(self):
+    def _judged_libraries(self):
+        """(loose library, {judged libraries}) as Navidrome spells them."""
+        lc = self.cfg.lifecycle
         with self.lock:
-            songs = [dict(r) for r in self.conn.execute("SELECT * FROM nd_songs")]
+            available = {r[0] for r in self.conn.execute("SELECT DISTINCT library FROM nd_songs")}
+        available |= {n for r in self.last_syncs() for n in r["libraries"]}
+        loose = resolve(lc.loose_library, available)
+        return loose, {resolve(n, available) for n in lc.judge_libraries} - {None}
+
+    def _snapshot(self):
+        """What judging needs: the judged libraries' songs, the signals for them and for
+        songs in playlists, and the playlists (each entry with when it was last played)."""
+        _, judged = self._judged_libraries()
+        marks = ", ".join("?" * len(judged)) or "NULL"
+        with self.lock:
+            songs = [
+                dict(r) for r in self.conn.execute(f"SELECT * FROM nd_songs WHERE library IN ({marks})", (*judged,))
+            ]
             signals = {}
-            for r in self.conn.execute("SELECT * FROM nd_user_songs"):
+            rows = self.conn.execute(
+                f"SELECT * FROM nd_user_songs WHERE song_id IN (SELECT song_id FROM nd_songs WHERE library IN ({marks}))"
+                " OR song_id IN (SELECT song_id FROM nd_playlist_songs)",
+                (*judged,),
+            )
+            for r in rows:
                 signals.setdefault(r["song_id"], {})[r["user"]] = dict(r)
-            playlists = {}  # (user, playlist_id) -> {"name", "songs"}
+            playlists = {}  # (user, playlist_id) -> {"name", "songs", "played": {song: when}}
             for r in self.conn.execute("SELECT * FROM nd_playlist_songs"):
-                p = playlists.setdefault((r["user"], r["playlist_id"]), {"name": r["playlist"], "songs": []})
+                p = playlists.setdefault(
+                    (r["user"], r["playlist_id"]), {"name": r["playlist"], "songs": [], "played": {}}
+                )
                 p["songs"].append(r["song_id"])
+                if r["played"]:
+                    p["played"][r["song_id"]] = r["played"]
         return songs, signals, playlists
 
     def judged(self):
         """Every track in the judged libraries: [{id, path (loose only), library, title,
         artist, mbid, navidrome_id, added, matched, ambiguous}]."""
-        lc = self.cfg.lifecycle
         songs, _, _ = self._snapshot()
         out = []
-        available = {s["library"] for s in songs} | {n for r in self.last_syncs() for n in r["libraries"]}
-        loose = resolve(lc.loose_library, available)
-        judged = {resolve(n, available) for n in lc.judge_libraries} - {None}
+        loose, judged = self._judged_libraries()
         if loose and loose in judged:
             out += self._loose_tracks([s for s in songs if s["library"] == loose])
         for s in songs:
@@ -353,7 +394,10 @@ class Lifecycle:
         active, member = {}, {}  # (user, playlist) -> bool; (user, song) -> [playlist keys]
         for key, p in playlists.items():
             user = key[0]
-            last = max((signals.get(s, {}).get(user, {}).get("last_played") or 0 for s in p["songs"]), default=0)
+            last = max(
+                (p["played"].get(s) or signals.get(s, {}).get(user, {}).get("last_played") or 0 for s in p["songs"]),
+                default=0,
+            )
             active[key] = bool(last) and now - last <= active_days * DAY
             for s in p["songs"]:
                 member.setdefault((user, s), []).append(key)
@@ -470,10 +514,10 @@ class Lifecycle:
                 t["album"] = {"id": r["id"], "title": f"{r['artist']} - {r['title']}", "state": r["state"]}
             elif t.get("path") and not t.get("mbid"):
                 t["album"] = {"state": "unknown", "why": "not identified on MusicBrainz"}
-        songs, _, _ = self._snapshot()
-        loose = resolve(self.cfg.lifecycle.loose_library, {s["library"] for s in songs})
+        loose, _ = self._judged_libraries()
         here = {t["path"] for t in self.judged() if t.get("path")}
-        outside = [s for s in songs if s["library"] != loose]
+        with self.lock:
+            outside = [dict(r) for r in self.conn.execute("SELECT * FROM nd_songs WHERE library != ?", (loose or "",))]
         report["superseded"] = [t for t in self.gate.superseded(outside) if t["path"] in here]
 
     @staticmethod
@@ -529,7 +573,15 @@ class Lifecycle:
             return None
         want_t = norm(tidy_title(title or ""))
         want_names = {norm(a) for a in split_artists(artist or "")} | {norm(artist or "")}
-        for b in self.blocks(user):
+        # only blocks that could match: this recording, this title, or an alias with it
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM blocks WHERE user = ? AND ((mbid != '' AND lower(mbid) = ?) OR title = ? "
+                "OR instr(aliases, ?) > 0)",
+                (user, (mbid or "").lower() or "\x00", want_t or "\x00", json.dumps(want_t) if want_t else "\x00"),
+            )
+            candidates = [dict(r) for r in rows]
+        for b in candidates:
             if mbid and b["mbid"] and mbid.lower() == b["mbid"].lower():
                 return b
             if not want_t:

@@ -144,8 +144,9 @@ def test_default_policy_with_two_users(world):
     lc, _, _, _ = world
     assert lc.decide()["note"] == "no signals read from Navidrome yet"
     summary = lc.sync()
-    assert summary["me"] == {"songs": 11, "with_signals": 4, "playlists": 0}
-    assert summary["guest"] == {"songs": 11, "with_signals": 4, "playlists": 2}  # m1's plays count for both
+    # only the judged library is read per user (the main library's songs once, for upgrades)
+    assert summary["me"] == {"songs": 9, "with_signals": 3, "playlists": 0}
+    assert summary["guest"] == {"songs": 9, "with_signals": 3, "playlists": 2}
 
     r = lc.decide()
     # purge needs everyone: block or purge from each user
@@ -224,7 +225,7 @@ def test_nothing_is_purged_while_a_users_signals_are_missing(world):
     lc, nav, _, _ = world
     nav.fail.add("guest-key")
     out = lc.sync()
-    assert "error" in out["guest"] and out["me"]["songs"] == 11
+    assert "error" in out["guest"] and out["me"]["songs"] == 9
     r = lc.decide()
     assert r["purge"] == [] and r["waiting_for"] == ["guest"]
     assert "Night Drive" in titles(r["blocked"])  # my block still stands
@@ -344,7 +345,7 @@ def test_navidrome_reads_every_song_in_pages():
     assert [p["songOffset"] for p in searches] == [0, 2, 4]
     assert all(p["query"] == '""' and p["musicFolderId"] == 2 for p in searches)
     assert nav.libraries() == [{"id": 2, "name": "Loose tracks"}]
-    assert nav.playlists() == [{"id": "p", "name": "Quiet", "owner": "me", "songs": ["s1", "s3"]}]
+    assert nav.playlists() == [{"id": "p", "name": "Quiet", "owner": "me", "songs": ["s1", "s3"], "played": {}}]
     nav.replace_playlist("p", ["s3", "s1"])
     assert calls[-1] == ("createPlaylist", {"playlistId": "p", "songId": ["s3", "s1"]})
 
@@ -374,7 +375,7 @@ def test_api_and_cli(tmp_path, world, capsys):
         assert "no signals read from Navidrome yet" in capsys.readouterr().out
         cli.main(["cleanup", "--sync", *common])
         out = capsys.readouterr().out
-        assert "me: 11 songs, 4 played/rated/starred, 0 playlists" in out
+        assert "me: 9 songs, 3 played/rated/starred, 0 playlists" in out
         line = f"{track_id('/dl/3.mp3')}  Example Band - Old Silence: me: never played in 60 days; guest: never"
         assert line in out
         day = "  Example Band - Day Drive: me: rated 1; guest: starred  (no album: not identified on MusicBrainz)"
@@ -588,3 +589,15 @@ def test_keeping_superseded_copies(world, tmp_path):
     lc.sync()
     lc.sync()
     assert lc.decide()["superseded"] == [] and lib.unregistered == []
+
+
+def test_a_playlist_is_active_from_its_own_entries_plays(world):
+    """The main library isn't read per user any more: a playlist played lately through
+    a main-library song counts as active from the playlist entry's own last play."""
+    lc, nav = world[0], world[1]
+    nav.playlists_["guest-key"][1]["songs"] = ["s3", "m2"]  # "Stale" holds a never-played loose song
+    nav.playlists_["guest-key"][1]["played"] = {"m2": iso(NOW - DAY)}  # and a main-library song played yesterday
+    lc.sync()
+    s3 = next(t for t in lc.decide(every=True)["tracks"] if t["title"] == "Old Silence")
+    assert s3["status"] == "kept"  # in a playlist played lately
+    assert lc.conn.execute("SELECT count(*) FROM nd_user_songs WHERE song_id = 'm2'").fetchone()[0] == 0
