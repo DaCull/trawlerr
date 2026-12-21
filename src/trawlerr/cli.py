@@ -263,7 +263,7 @@ def cmd_cleanup(cfg, args):
         for t in report["superseded"]:
             print(f"  {t['id']}  {t['artist']} - {t['title']}: now on {t['album']}")
     if report["blocked"]:
-        print("blocked (per user; not enforced on requests yet):")
+        print("blocked (per user: never fetched again for them):")
         for t in report["blocked"]:
             print(f"  {t['artist']} - {t['title']}: for {', '.join(t['decision']['blocked_for'])}")
     extra = [t for t in report.get("duplicates", []) if t["duplicate"] != "kept"]

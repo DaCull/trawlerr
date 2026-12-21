@@ -200,3 +200,32 @@ def test_set_password_command(tmp_path, monkeypatch, capsys):
         cli.cmd_set_password(cfg, argparse.Namespace(username="cullen", clear=False))
     assert cli.cmd_set_password(cfg, argparse.Namespace(username=None, clear=True)) == 0
     assert not Auth(cfg.server.database).has_password()
+
+
+def test_album_decisions_from_the_page_name_who_decided(web):
+    app, base = web
+    app.auth.set_password("cullen", "correct horse")
+    _, headers, _ = req(base, "/api/v1/login", "POST", {"username": "cullen", "password": "correct horse"})
+    session = {"Cookie": headers["Set-Cookie"].split(";")[0], "X-Trawlerr-Request": "1"}
+    alt = {
+        "releasegroup": "rg-2",
+        "title": "First Album",
+        "artist": "Example Band",
+        "artist_mbid": "ar-1",
+        "type": "Album",
+    }
+    app.gate._save(
+        {
+            "id": "abc123", "releasegroup": "rg-1", "title": "Greatest Hits", "artist": "Example Band",
+            "artist_mbid": "ar-1", "type": "Album, Compilation", "requested_by": ["cullen"],
+            "tracks": [{"path": "/dl/1.mp3", "title": "Night Drive", "artist": "Example Band"}],
+            "state": "held", "created": 1.0, "flag": "compilation",
+            "options": [{**alt, "why": "the studio album the song first appears on"}],
+        }
+    )  # fmt: skip
+    assert json.loads(req(base, "/api/v1/ui/badges", headers=session)[2])["albums"] == 1
+    status, _, body = req(base, "/api/v1/albums/abc123", "POST", {"action": "approve", "option": 1}, headers=session)
+    r = json.loads(body)
+    assert status == 200 and r["releasegroup"] == "rg-2" and r["state"] == "approved" and r["decided_by"] == "cullen"
+    status, _, body = req(base, "/api/v1/albums/abc123", "POST", {"action": "approve", "option": 1}, headers=session)
+    assert status == 409  # already switched

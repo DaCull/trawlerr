@@ -143,7 +143,8 @@ def make_handler(app):
                     if body.get("action") not in ("approve", "reject"):
                         raise ValueError('expected {"action": "approve" | "reject", "option"?: n, "note"?}')
                     ref = m.group(1) + (f"/{int(body['option'])}" if body.get("option") else "")
-                    out = app.gate.decide([ref], body["action"], body.get("by") or "admin", body.get("note"))
+                    by = body.get("by") or (name if how == "session" else "admin")
+                    out = app.gate.decide([ref], body["action"], by, body.get("note"))
                     if out["refused"]:
                         return self._send(409, {"error": out["refused"][ref]})
                     return self._send(200, app.gate.get(out["done"][0]))
