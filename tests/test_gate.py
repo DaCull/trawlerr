@@ -31,6 +31,7 @@ class FakeLidarr:
     def __init__(self):
         self.albums, self.artists, self.searched, self.added, self.pending = {}, set(), [], [], set()
         self.next_id = 100
+        self.stuck, self.refreshed, self.add_fails = False, [], 0
 
     def _new(self, rg, files=0, total=10):
         self.next_id += 1
@@ -38,7 +39,7 @@ class FakeLidarr:
         return self.albums[rg]
 
     def album(self, rg):
-        if rg in self.pending:  # an added artist's albums show up after Lidarr refreshes it
+        if rg in self.pending and not self.stuck:  # an added artist's albums show up after a refresh
             self.pending.discard(rg)
             self._new(rg)
             return None
@@ -53,8 +54,14 @@ class FakeLidarr:
         self.pending.add(rg)
 
     def add_album(self, rg):
+        if self.add_fails:
+            self.add_fails -= 1
+            raise RuntimeError("nuLMD busy")
         self.added.append(("album", rg))
         return self._new(rg)
+
+    def refresh_artist(self, artist_id):
+        self.refreshed.append(artist_id)
 
     def monitor_and_search(self, album_id):
         self.searched.append(album_id)
@@ -114,6 +121,22 @@ def test_a_new_artist_is_added_unmonitored_then_searched(gate):
     assert g.get(r["id"])["state"] == "searching" and lid.searched
 
 
+def test_an_album_lidarr_never_lists_is_added_directly(gate):
+    g, lid, cfg, clock = gate
+    cfg.gate.hold = "none"
+    lid.stuck, lid.add_fails = True, 1  # the artist's refresh failed; nuLMD busy the first time
+    g.run([upgrade("/dl/2", "rec-2")])
+    r = g.get(request_id("rg-2"))
+    g.poll()
+    assert g.get(r["id"])["state"] == "adding" and lid.refreshed == []  # too soon to step in
+    clock[0] += 601
+    g.poll()
+    r = g.get(r["id"])
+    assert r["state"] == "adding" and lid.refreshed == [1] and "nuLMD busy" in r["note"]
+    g.poll()
+    assert g.get(r["id"])["state"] == "searching" and ("album", "rg-2") in lid.added and lid.searched
+
+
 def test_hold_others_lets_the_admins_own_upgrades_through(gate):
     g, lid, cfg, _ = gate
     cfg.gate.hold = "others"
@@ -157,6 +180,7 @@ def test_already_owned_rejected_and_timeouts(gate):
     assert g.get(two)["state"] == "adding"
     clock[0] += DAY + 1
     lid.pending.clear()  # Lidarr never lists it
+    lid.add_fails = 99  # and won't take the album on its own either
     g.poll()
     assert g.get(two)["state"] == "failed" and "metadata profile" in g.get(two)["note"]
 
