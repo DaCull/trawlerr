@@ -78,8 +78,11 @@ class Lidarr:
         }
         added = self._send("POST", "/artist", artist) or {}
         if added.get("id"):  # list its albums now rather than whenever Lidarr gets to it
-            self._send("POST", "/command", {"name": "RefreshArtist", "artistId": added["id"]})
+            self.refresh_artist(added["id"])
         return added
+
+    def refresh_artist(self, artist_id):
+        self._send("POST", "/command", {"name": "RefreshArtist", "artistId": artist_id})
 
     def add_album(self, releasegroup):
         """Add one album to an artist Lidarr has but doesn't list it for (its metadata

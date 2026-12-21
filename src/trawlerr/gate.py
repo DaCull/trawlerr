@@ -44,6 +44,7 @@ ALBUM_KEYS = ("releasegroup", "title", "artist", "artist_mbid", "type")
 DAY = 86400
 OPEN = ("held", "approved", "adding", "searching")
 ADD_WAIT_S = DAY  # an added artist's album should show up in Lidarr within this
+ADD_NUDGE_S = 600  # not listed after this: add just the album (the artist's refresh may have failed)
 
 
 def request_id(releasegroup):
@@ -312,6 +313,8 @@ class Gate:
             try:
                 album = self.lidarr.album(r["releasegroup"])
                 if r["state"] == "adding":
+                    if not album and now - r["sent"] > ADD_NUDGE_S:
+                        album = self._nudge(r)
                     if album:
                         self.lidarr.monitor_and_search(album["id"])
                         r.update(state="searching", lidarr_album_id=album["id"], note=None)
@@ -324,6 +327,19 @@ class Gate:
                 self._save(r)
             except Exception as e:  # noqa: BLE001 - Lidarr briefly unreachable: look again later
                 log.info("checking album request %s in Lidarr failed: %s", r["id"], e)
+
+    def _nudge(self, r):
+        """An added artist's album still isn't listed (a big discography's refresh can fail
+        or take ages): add just that album; failing that, ask for another refresh."""
+        try:
+            return self.lidarr.add_album(r["releasegroup"])
+        except Exception as e:  # noqa: BLE001
+            log.info("adding album %s to Lidarr directly failed (%s); refreshing the artist again", r["id"], e)
+            artist = self.lidarr.artist(r["artist_mbid"])
+            if artist:
+                self.lidarr.refresh_artist(artist["id"])
+            r["note"] = f"waiting for Lidarr to list the album ({e})"
+            return None
 
     def start(self):
         """Send approved requests and follow sent ones every poll_minutes (Lidarr takes
