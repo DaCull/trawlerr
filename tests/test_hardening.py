@@ -85,7 +85,7 @@ def test_downloaded_paths_stay_in_the_downloads_folder(tmp_path):
 
 def seed(jobs, items):
     """Tracks straight into the store (no worker picks them up): [(state, ctx text)]."""
-    jobs._exec("INSERT INTO jobs VALUES ('j1', ?, 'test')", (jobs.now(),))
+    jobs._exec("INSERT INTO jobs (id, created, client) VALUES ('j1', ?, 'test')", (jobs.now(),))
     for n, (state, ctx) in enumerate(items, 1):
         jobs._exec(
             "INSERT INTO items (job_id, position, request, state, updated, ctx) VALUES ('j1', ?, ?, ?, ?, ?)",
@@ -212,7 +212,7 @@ def test_old_history_and_cache_are_pruned(tmp_path):
     clock = [1_000_000_000.0]
     jobs = Jobs(str(tmp_path / "j.db"), object(), 1, now=lambda: clock[0])
     jobs.shutdown()
-    jobs._exec("INSERT INTO jobs VALUES ('j1', ?, 'test')", (clock[0],))
+    jobs._exec("INSERT INTO jobs (id, created, client) VALUES ('j1', ?, 'test')", (clock[0],))
     for n, state in enumerate(("fetched", "not_found", "queued"), 1):
         jobs._exec(
             "INSERT INTO items (job_id, position, request, state, updated) VALUES ('j1', ?, '{}', ?, ?)",
@@ -230,3 +230,23 @@ def test_old_history_and_cache_are_pruned(tmp_path):
     jobs.keep_history_days = 0
     jobs._exec("UPDATE items SET state = 'failed'")
     assert jobs.prune() == 0  # 0 keeps everything
+
+
+def test_the_remembered_backfill_runs_once(tmp_path):
+    from trawlerr.remembered import Remembered
+
+    calls = []
+
+    class Rem(Remembered):
+        def remember(self, *a):
+            calls.append(a)
+
+    db = str(tmp_path / "j.db")
+    jobs = Jobs(db, object(), 1, remembered=Rem(db))
+    jobs.shutdown()
+    seed(jobs, [("fetched", "{}")])
+    jobs._exec("UPDATE items SET result = ?", (json.dumps({"path": "/dl/a.flac"}),))
+    jobs._exec("DELETE FROM jobs_meta")
+    Jobs(db, object(), 1, remembered=Rem(db)).shutdown()  # first start of 0.14 on an old database
+    Jobs(db, object(), 1, remembered=Rem(db)).shutdown()  # every start after that
+    assert len(calls) == 1

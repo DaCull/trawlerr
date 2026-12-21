@@ -59,6 +59,16 @@ def make_handler(app):
             if not name:
                 return self._send(401, {"error": "missing or wrong API key, or not signed in"})
             rec = getattr(self, "key_rec", None)  # a named key: its name is the client, its users the limit
+            # which key makes a request: a fetch key may only answer its own
+            owner = f"key:{rec['id']}" if rec else {"fetch": "fetch", "key": "admin"}.get(how, f"user:{name}")
+
+            def owns(job):
+                if job.get("owner"):
+                    return job["owner"] == owner
+                # made before owners were recorded (0.14): a named key by its client name;
+                # the config's fetch key keeps answering those (it may have made them)
+                return job.get("client") == rec["name"] if rec else True
+
             if how == "fetch" and not web.fetch_may(method, path):
                 return self._send(
                     403, {"error": "the fetch key can't do this: it needs the admin key or a signed-in user"}
@@ -94,12 +104,13 @@ def make_handler(app):
                         body.get("client"),
                         bool(body.get("review")),
                         {k: body[k] for k in ("review_window", "on_timeout", "queue_wait", "user") if k in body},
+                        owner=owner,
                     )
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)
-                if method == "POST" and m and rec and rec["scope"] == "fetch":
+                if method == "POST" and m and how == "fetch":
                     job = app.jobs.get(m.group(1))
-                    if job and job.get("client") != rec["name"]:
+                    if job and not owns(job):
                         return self._send(403, {"error": "this key can only answer requests it made"})
                 if method == "POST" and m:
                     body = self._body(100_000)
@@ -178,6 +189,8 @@ def make_handler(app):
                     if not app.lifecycle.unblock(body["user"], body["artist"], body["title"]):
                         return self._send(404, {"error": "no such block"})
                     return self._send(200, {"unblocked": True})
+                if path.startswith("/api/v1/keys") and not web.may_manage(how):
+                    return self._send(403, {"error": "sign in (or use the admin key) to manage keys"})
                 if method == "GET" and path == "/api/v1/keys":
                     cfg_keys = {"admin": bool(app.api_key), "fetch": bool(app.cfg.server.fetch_api_key)}
                     return self._send(200, {"keys": app.keys.list(), "config": cfg_keys})
@@ -198,8 +211,8 @@ def make_handler(app):
                     form = overrides.rules_form()
                     return self._send(200, {"settings": ov.view(), "problems": ov.problems, "rules_form": form})
                 if method == "POST" and path == "/api/v1/settings":
-                    if not web.is_admin(how):
-                        return self._send(403, {"error": "only an admin can change settings"})
+                    if not web.may_manage(how):
+                        return self._send(403, {"error": "sign in (or use the admin key) to change settings"})
                     body = self._body(100_000)
                     section, key = body.get("section"), body.get("key")
                     if not isinstance(section, str) or not isinstance(key, str):
@@ -221,7 +234,13 @@ def make_handler(app):
                     reqs = app.gate.requests(tuple(states.split(",")) if states else None)
                     return self._send(
                         200,
-                        {"albums": reqs, "room": app.gate.room(), "usage": app.gate.usage(), "admin": app.gate.admin()},
+                        {
+                            "albums": reqs,
+                            "room": app.gate.room(),
+                            "usage": app.gate.usage(),
+                            "admin": app.gate.admin(),
+                            "risks": app.gate.risks(),
+                        },
                     )
                 m = re.fullmatch(r"/api/v1/albums/([0-9a-f]+)", path)
                 if method == "POST" and m:

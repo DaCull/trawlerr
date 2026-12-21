@@ -49,6 +49,8 @@ class Keys:
             raise ValueError(f"scope must be {' or '.join(SCOPES)}")
         if users is not None and (not isinstance(users, list) or not all(isinstance(u, str) and u for u in users)):
             raise ValueError("users must be a list of user names (or left out for any user)")
+        if users and scope == "admin":  # an admin key can do everything; a user list would only look like a limit
+            raise ValueError("only fetch keys can be limited to users: an admin key acts for everyone")
         key = PREFIX + secrets.token_urlsafe(30)
         kid = secrets.token_hex(4)
         with self.lock, self.conn:

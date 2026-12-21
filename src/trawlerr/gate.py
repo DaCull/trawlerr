@@ -284,10 +284,27 @@ class Gate:
             recent = [size for at, size in sent if now - at < span]
             out[name] = {
                 "albums": len(recent),
+                "unknown_size": sum(1 for size in recent if not size),  # not counted in bytes yet
                 "albums_cap": count_cap or None,
                 "bytes": sum(recent),
                 "bytes_cap": int(gb_cap * 1e9) if gb_cap else None,
             }
+        return out
+
+    def risks(self):
+        """Settings that leave the tracker account less protected than the defaults:
+        shown on the Albums and Gate pages and logged at startup."""
+        g, out = self.cfg.gate, []
+        if g.hold == "none":
+            out.append(
+                {"key": "hold", "text": "Approvals are off: album requests go to Lidarr without waiting for the admin."}
+            )
+        if not g.hold_flagged and g.hold != "all":
+            out.append({"key": "hold_flagged", "text": "Live and compilation picks don't wait for the admin."})
+        if not g.per_day and not g.per_week:
+            out.append({"key": "per_day", "text": "There's no cap on the number of albums."})
+        if not g.size_per_day_gb and not g.size_per_week_gb:
+            out.append({"key": "size_per_day_gb", "text": "There's no size budget."})
         return out
 
     def room(self):
@@ -360,6 +377,19 @@ class Gate:
         if not self.lidarr:
             return
         now, timeout = self.now(), self.cfg.gate.search_timeout_days * DAY
+        # imported lately with no size known yet (Lidarr didn't say): keep asking, so the
+        # size budget counts it
+        for r in self.requests(("imported",)):
+            if r.get("size") or not r.get("sent") or now - r["sent"] > 7 * DAY:
+                continue
+            try:
+                album = self.lidarr.album(r["releasegroup"])
+                if album:
+                    self._note_size(r, album)
+                    if r.get("size"):
+                        self._save(r)
+            except Exception as e:  # noqa: BLE001 - next round
+                log.info("reading the size of album request %s failed: %s", r["id"], e)
         for r in self.requests(("adding", "searching")):
             try:
                 album = self.lidarr.album(r["releasegroup"])
@@ -408,6 +438,9 @@ class Gate:
     def start(self):
         """Send approved requests and follow sent ones every poll_minutes (Lidarr takes
         a while to list an added artist's albums), in the background."""
+
+        for risk in self.risks():
+            log.warning("tracker gate: %s", risk["text"])
 
         def loop():
             while not self._stop.wait(max(self.cfg.gate.poll_minutes, 1) * 60):
