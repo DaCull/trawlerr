@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.6, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.7, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -190,12 +190,17 @@ trawlerr serves a web UI on the same port as its API (7979): open
 `http://<trawlerr's address>:7979/`. It follows the layout of the *arr apps
 (Lidarr, Sonarr): a sidebar of sections, a top bar with **Add New**.
 
-This first version has **Queue** (what trawlerr is working on or waiting for,
-with Cancel for tracks waiting on you or an uploader), **History** (finished
-tracks, filterable) and **System → Status** (whether slskd, Navidrome, Lidarr
-and MusicBrainz answer, the background tasks with **Run now**, and the
+Pages so far: **Queue** (what trawlerr is working on or waiting for), **History**
+(finished tracks, filterable), **Wanted → Review** (tracks held for you: fetch the
+best file, pick another, try a different MusicBrainz recording, or cancel),
+**Wanted → Albums** (the tracker gate: approve, reject, or approve the studio
+alternative to a live or compilation pick; one at a time or ticked in bulk),
+**Library → Cleanup** (the lifecycle report: tick tracks to purge, superseded
+loose copies and duplicates, and remove them after a confirmation; read
+Navidrome's signals now) and **System → Status** (whether slskd, Navidrome,
+Lidarr and MusicBrainz answer, the background tasks with **Run now**, and the
 version). The other pages say which command does the same job until they're
-built.
+built. Album decisions made in the page are recorded under the signed-in name.
 
 Sign in with a username and password. Set them on the server (the password is
 stored hashed in trawlerr's database, never in the config):
