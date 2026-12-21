@@ -4,14 +4,13 @@ import difflib
 import json
 import logging
 import re
-import sqlite3
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
 
 from . import __version__
-from .util import HttpError, RateLimiter, bare_title, http_json, norm, split_artists
+from .util import HttpError, RateLimiter, bare_title, connect, http_json, norm, split_artists
 
 log = logging.getLogger("trawlerr")
 
@@ -183,7 +182,7 @@ class Cache:
     SCHEMA = "CREATE TABLE IF NOT EXISTS mb_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched REAL NOT NULL)"
 
     def __init__(self, path, ttl_s=30 * 86400, empty_ttl_s=3 * 86400, now=time.time):
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.conn = connect(path)
         self.lock = threading.Lock()
         self.ttl_s, self.empty_ttl_s, self.now = ttl_s, empty_ttl_s, now
         with self.lock:

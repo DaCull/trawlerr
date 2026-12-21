@@ -14,18 +14,33 @@ from .lifecycle import track_id
 log = logging.getLogger("trawlerr")
 
 
+class TooLarge(Exception):
+    """A request body past the route's limit (413)."""
+
+
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"trawlerr/{__version__}"
 
         def log_message(self, fmt, *args):
-            log.debug("%s %s", self.address_string(), fmt % args)
+            # never the query string: ?apikey= would put a key in the log
+            log.debug("%s %s", self.address_string(), re.sub(r"\?\S*", "", fmt % args))
+
+        def _body(self, limit=100_000):
+            """The JSON body; TooLarge (413, connection closed) past `limit` bytes, so
+            nothing is left half-read on a kept-alive connection."""
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > limit:
+                raise TooLarge
+            return json.loads(self.rfile.read(length) or b"{}")
 
         def _send(self, status, payload):
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -63,10 +78,7 @@ def make_handler(app):
                 if method == "GET" and path == "/api/v1/ui/badges":
                     return self._send(200, status.badges(app))
                 if method == "POST" and path == "/api/v1/requests":
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length > 1_000_000:
-                        return self._send(413, {"error": "request too large"})
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = self._body(1_000_000)
                     job_id = app.jobs.submit(
                         body.get("tracks") or [],
                         body.get("client"),
@@ -76,10 +88,7 @@ def make_handler(app):
                     return self._send(202, {"id": job_id})
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)/tracks/(\d+)", path)
                 if method == "POST" and m:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length > 100_000:
-                        return self._send(413, {"error": "request too large"})
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = self._body(100_000)
                     try:
                         app.jobs.decide(m.group(1), int(m.group(2)), body)
                     except KeyError:
@@ -123,10 +132,7 @@ def make_handler(app):
                     user = (query.get("user") or [None])[0]
                     return self._send(200, {"blocks": app.lifecycle.blocks(user)})
                 if method == "POST" and path == "/api/v1/lifecycle/cleanup":
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length > 100_000:
-                        return self._send(413, {"error": "request too large"})
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = self._body(100_000)
                     ids = body.get("remove")
                     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                         raise ValueError('expected {"remove": ["<track id>", ...]} from the cleanup report')
@@ -142,15 +148,13 @@ def make_handler(app):
                     return self._send(200, {"tracks": tracks, "signals_read": report.get("signals_read")})
                 m = re.fullmatch(r"/api/v1/library/loose/tracks/([0-9a-f]+)", path)
                 if method == "POST" and m:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    body = json.loads(self.rfile.read(min(length, 10_000)) or b"{}")
+                    body = self._body(10_000)
                     try:
                         return self._send(200, app.identify(m.group(1), body.get("mbid")))
                     except KeyError:
                         return self._send(404, {"error": "no such loose track"})
                 if method == "POST" and path == "/api/v1/lifecycle/blocks":
-                    length = int(self.headers.get("Content-Length") or 0)
-                    body = json.loads(self.rfile.read(min(length, 10_000)) or b"{}")
+                    body = self._body(10_000)
                     if body.get("action") != "unblock" or not all(body.get(k) for k in ("user", "artist", "title")):
                         raise ValueError('expected {"action": "unblock", "user", "artist", "title"}')
                     if not app.lifecycle.unblock(body["user"], body["artist"], body["title"]):
@@ -166,12 +170,14 @@ def make_handler(app):
                     return self._send(200, {"albums": reqs, "room": app.gate.room(), "admin": app.gate.admin()})
                 m = re.fullmatch(r"/api/v1/albums/([0-9a-f]+)", path)
                 if method == "POST" and m:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    body = json.loads(self.rfile.read(min(length, 100_000)) or b"{}")
+                    body = self._body(100_000)
                     if body.get("action") not in ("approve", "reject"):
                         raise ValueError('expected {"action": "approve" | "reject", "option"?: n, "note"?}')
-                    ref = m.group(1) + (f"/{int(body['option'])}" if body.get("option") else "")
-                    by = body.get("by") or (name if how == "session" else "admin")
+                    option = body.get("option")
+                    if option is not None and (not isinstance(option, int) or isinstance(option, bool) or option < 1):
+                        raise ValueError("option must be the number of an alternative, from 1")
+                    ref = m.group(1) + (f"/{option}" if option else "")
+                    by = name if how in ("session", "local") else "API key"  # who, not what the body says
                     out = app.gate.decide([ref], body["action"], by, body.get("note"))
                     if out["refused"]:
                         return self._send(409, {"error": out["refused"][ref]})
@@ -180,17 +186,26 @@ def make_handler(app):
                     since = float((query.get("since") or ["0"])[0])
                     return self._send(200, {"tracks": app.jobs.fetched_since(since)})
                 return self._send(404, {"error": "not found"})
+            except TooLarge:
+                raise
             except (ValueError, json.JSONDecodeError) as e:
                 return self._send(400, {"error": str(e)})
             except Exception as e:
                 log.exception("request failed")
                 return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
+        def _handle(self, method):
+            try:
+                self._route(method)
+            except TooLarge:
+                self.close_connection = True  # the rest of the body is still unread
+                self._send(413, {"error": "request too large"})
+
         def do_GET(self):
-            self._route("GET")
+            self._handle("GET")
 
         def do_POST(self):
-            self._route("POST")
+            self._handle("POST")
 
     return Handler
 

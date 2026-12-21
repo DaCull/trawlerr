@@ -7,10 +7,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
+
+from .util import connect
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS web_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -34,7 +35,7 @@ def _token_hash(token: str) -> str:
 
 class Auth:
     def __init__(self, db_path: str, session_days: int = 30, now: Callable[[], float] = time.time) -> None:
-        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn = connect(db_path)
         self.lock = threading.RLock()
         self.session_s = max(1, session_days) * 86400.0
         self.now = now
@@ -96,7 +97,10 @@ class Auth:
             return None
         name_ok = hmac.compare_digest(username.strip().casefold(), self.username().casefold())
         if not (self._password_ok(password) and name_ok):
-            self.failures.setdefault(address, []).append(self.now())
+            now = self.now()
+            if len(self.failures) > 1000:  # many addresses: forget the ones whose window has passed
+                self.failures = {a: ts for a, ts in self.failures.items() if ts and now - ts[-1] < FAILURE_WINDOW_S}
+            self.failures.setdefault(address, []).append(now)
             return None
         self.failures.pop(address, None)
         token = secrets.token_urlsafe(32)

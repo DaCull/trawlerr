@@ -24,7 +24,7 @@ from datetime import datetime
 
 from .matcher import tidy_title
 from .policy import DEFAULT_COMBINE, DEFAULT_RULES, Policy, View, combine, describe
-from .util import norm, split_artists
+from .util import connect, norm, split_artists
 
 log = logging.getLogger("trawlerr")
 
@@ -96,7 +96,7 @@ class Lifecycle:
         self.remembered = None  # set by App: the request wordings that fetched each loose file
         self.gate = None  # set by App: album upgrades
         self.last_run = None
-        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.conn = connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self._stop = threading.Event()

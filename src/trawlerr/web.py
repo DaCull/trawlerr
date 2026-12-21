@@ -56,9 +56,18 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
     user = app.auth.check(session_token(handler))
     if user:
         return user, "session"
-    if app.cfg.web.local_no_auth and is_local(handler.client_address[0]):
+    if app.cfg.web.local_no_auth and is_local(handler.client_address[0]) and not forwarded(handler):
         return app.auth.username(), "local"
     return None, ""
+
+
+PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
+
+
+def forwarded(handler: Any) -> bool:
+    """Came through a reverse proxy? Then the address seen is the proxy's (private),
+    not the visitor's, and it must never count as local."""
+    return any(handler.headers.get(h) for h in PROXY_HEADERS)
 
 
 def serve_static(handler: Any, app: Any, path: str) -> None:
@@ -100,9 +109,8 @@ def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, 
         )
         return
     if path == "/api/v1/login" and method == "POST":
-        length = min(int(handler.headers.get("Content-Length") or 0), 10_000)
         try:
-            body = json.loads(handler.rfile.read(length) or b"{}")
+            body = handler._body(10_000)
         except json.JSONDecodeError:
             body = {}
         if not app.auth.has_password():

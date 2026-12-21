@@ -79,21 +79,28 @@ class Slskd:
         except HttpError:
             pass
 
+    def _inside(self, path):
+        root = os.path.realpath(self.downloads_dir)
+        return os.path.commonpath([root, os.path.realpath(path)]) == root
+
     def local_path(self, filename, size=None):
         """Where slskd saved a finished download: <downloads>/<remote folder>/<file>.
 
         Falls back to looking for the file name (and size) anywhere under the
         downloads folder, newest first, in case slskd placed it differently."""
-        parts = [p for p in filename.replace("\\", "/").split("/") if p]
-        base = parts[-1] if parts else filename
+        # the uploader chose this name: never let it point outside the downloads folder
+        parts = [p for p in filename.replace("\\", "/").split("/") if p and p not in (".", "..")]
+        base = parts[-1] if parts else ""
+        if not base:
+            return None
         if len(parts) >= 2:
             guess = os.path.join(self.downloads_dir, parts[-2], base)
-            if os.path.isfile(guess) and (size is None or os.path.getsize(guess) == size):
+            if self._inside(guess) and os.path.isfile(guess) and (size is None or os.path.getsize(guess) == size):
                 return guess
         found = []
         for root, _dirs, files in os.walk(self.downloads_dir):
             if base in files:
                 p = os.path.join(root, base)
-                if size is None or os.path.getsize(p) == size:
+                if self._inside(p) and (size is None or os.path.getsize(p) == size):
                     found.append(p)
         return max(found, key=os.path.getmtime) if found else None
