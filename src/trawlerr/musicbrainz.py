@@ -215,6 +215,7 @@ class MusicBrainz:
         self.headers = {"User-Agent": f"trawlerr/{__version__} ( {contact} )"}
         self.limit = RateLimiter(cfg.interval_s)
         self.cache = cache
+        self.last = None  # how the last request that wasn't cached went
 
     def _get(self, path, params):
         query = urllib.parse.urlencode(sorted({**params, "fmt": "json"}.items()))
@@ -224,9 +225,15 @@ class MusicBrainz:
         self.limit.wait()
         # MusicBrainz answers 503 when this IP goes over ~1 request/s. nuLMD shares the IP,
         # so pause at least 2 s to leave room for its calls: 2, 3, 4 ... s, ~27 s in all.
-        body = http_json(
-            "GET", f"{self.base}{key}", headers=self.headers, retries=6, backoff=lambda n: n + 2, min_pause=2.0
-        )
+        started = time.monotonic()
+        try:
+            body = http_json(
+                "GET", f"{self.base}{key}", headers=self.headers, retries=6, backoff=lambda n: n + 2, min_pause=2.0
+            )
+        except Exception as e:
+            self.last = {"at": time.time(), "ok": False, "error": str(e)[:200]}
+            raise
+        self.last = {"at": time.time(), "ok": True, "seconds": round(time.monotonic() - started, 1)}
         if self.cache and body is not None:
             self.cache.put(key, body)
             for rec in (body.get("recordings") or []) if isinstance(body, dict) else []:

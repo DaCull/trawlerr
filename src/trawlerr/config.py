@@ -106,6 +106,16 @@ class Gate:
 
 
 @dataclass
+class Web:
+    """The web UI, served on the API's port. The password is set with
+    `trawlerr set-password` (kept hashed in trawlerr's database, not here)."""
+
+    enabled: bool = True
+    local_no_auth: bool = False  # no sign-in from local (private) addresses, like the *arr apps' option
+    session_days: int = 30
+
+
+@dataclass
 class User:
     """A Navidrome user whose stars, ratings and plays count. With none listed, the
     user [navidrome].api_key belongs to is the only one."""
@@ -126,6 +136,7 @@ class Config:
     lifecycle: Lifecycle = field(default_factory=Lifecycle)
     lidarr: LidarrCfg = field(default_factory=LidarrCfg)
     gate: Gate = field(default_factory=Gate)
+    web: Web = field(default_factory=Web)
     users: list = field(default_factory=list)  # [[users]]: User
 
 
@@ -174,6 +185,8 @@ def load(path=None):
     for k in ("per_day", "per_week", "search_timeout_days", "poll_minutes"):
         if not isinstance(getattr(g, k), int) or getattr(g, k) < 0:
             raise ValueError(f"gate.{k} must be a whole number, 0 or more")
+    if not isinstance(cfg.web.session_days, int) or cfg.web.session_days < 1:
+        raise ValueError("web.session_days must be a whole number, 1 or more")
     for (section, key), env in SECRETS_FROM_ENV.items():
         if os.environ.get(env):
             setattr(getattr(cfg, section), key, os.environ[env])

@@ -8,6 +8,12 @@ port = 7979
 api_key = ""                         # clients send it as X-Api-Key; 16+ characters (openssl rand -hex 24)
 database = "/config/trawlerr.db"     # jobs and results
 
+[web]
+# The web UI, on the same port. Set its password with: trawlerr set-password
+enabled = true
+session_days = 30
+local_no_auth = false                # true: no sign-in from private-network addresses
+
 [slskd]
 url = "http://slskd:5030"
 api_key = ""                         # an slskd API key with read-write access

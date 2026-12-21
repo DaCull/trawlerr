@@ -320,6 +320,33 @@ def cmd_albums(cfg, args):
     return code
 
 
+def cmd_set_password(cfg, args):
+    """Set (or clear) the web UI's password, here in trawlerr's database."""
+    import getpass
+
+    from .auth import Auth
+
+    auth = Auth(cfg.server.database, cfg.web.session_days)
+    if args.clear:
+        auth.clear_password()
+        print("password cleared: the web UI can't be signed in to until one is set")
+        return 0
+    if not sys.stdin.isatty():
+        sys.exit(
+            "set-password asks for the password: run it in a terminal (docker exec -it trawlerr trawlerr set-password)"
+        )
+    username = args.username or input(f"username [{auth.username()}]: ").strip() or auth.username()
+    first = getpass.getpass("new password: ")
+    if first != getpass.getpass("again: "):
+        sys.exit("the passwords don't match; nothing changed")
+    try:
+        auth.set_password(username, first)
+    except ValueError as e:
+        sys.exit(f"not set: {e}")
+    print(f"password set for {username}; anyone signed in is signed out")
+    return 0
+
+
 def cmd_check_config(cfg, _args):
     missing = config.problems(cfg)
     for m in missing:
@@ -357,6 +384,9 @@ def main(argv=None):
     a.add_argument("--url", help="service URL (default: this machine, configured port)")
     a.add_argument("--api-key", help="API key (default: from the config)")
     a.add_argument("--json", action="store_true")
+    p = sub.add_parser("set-password", help="set the web UI's username and password (asks for them)")
+    p.add_argument("--username", help="the name to sign in with (default: as before, or admin)")
+    p.add_argument("--clear", action="store_true", help="remove the password (no one can sign in)")
     sub.add_parser("check-config", help="report missing settings")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -366,6 +396,7 @@ def main(argv=None):
         "get": cmd_get,
         "cleanup": cmd_cleanup,
         "albums": cmd_albums,
+        "set-password": cmd_set_password,
         "check-config": cmd_check_config,
     }
     return commands[args.cmd](cfg, args) or 0

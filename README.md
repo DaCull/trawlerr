@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.3, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.6, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -184,9 +184,38 @@ trawlerr cleanup --policy    # the rules and settings in effect
 trawlerr cleanup --remove 1a2b3c4d5e 6f7a8b9c0d
 ```
 
+## Web UI
+
+trawlerr serves a web UI on the same port as its API (7979): open
+`http://<trawlerr's address>:7979/`. It follows the layout of the *arr apps
+(Lidarr, Sonarr): a sidebar of sections, a top bar with **Add New**.
+
+This first version has **Queue** (what trawlerr is working on or waiting for,
+with Cancel for tracks waiting on you or an uploader), **History** (finished
+tracks, filterable) and **System → Status** (whether slskd, Navidrome, Lidarr
+and MusicBrainz answer, the background tasks with **Run now**, and the
+version). The other pages say which command does the same job until they're
+built.
+
+Sign in with a username and password. Set them on the server (the password is
+stored hashed in trawlerr's database, never in the config):
+
+```sh
+docker exec -it trawlerr trawlerr set-password            # username "admin"
+docker exec -it trawlerr trawlerr set-password --username cullen
+docker exec -it trawlerr trawlerr set-password --clear    # nobody can sign in
+```
+
+A new password signs everyone out. Five wrong passwords from one address in
+five minutes pause signing in from it for five minutes. Sessions last
+`[web] session_days` (30). API keys keep working for bots and scripts.
+`[web] local_no_auth = true` skips signing in from private-network addresses
+(off by default; only for a network nobody else is on). `[web] enabled =
+false` turns the UI off and leaves the API.
+
 ## API (v1)
 
-Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`).
+Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`), or a web UI session (whose changes must also send the header `X-Trawlerr-Request: 1`).
 
 | Method and path | What it does |
 | --- | --- |
@@ -206,6 +235,11 @@ Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`)
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 | `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
 | `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). |
+| `GET /api/v1/queue` | Tracks not yet finished, oldest first, each with `job`, `client`, `user` and `updated`. |
+| `GET /api/v1/history?before=&limit=` | Finished tracks, newest first (`before` is an `updated` time, for paging). |
+| `GET /api/v1/system/status` | `health` (each service: `name`, `state` ok/warn/error/off, `detail`), `tasks` (`name`, `every_s`, `last`, `next`, `enabled`, `running`) and `about`. |
+| `POST /api/v1/system/tasks/{signals\|gate\|sweep}` | Run a background task now: `202`, or `409` if it's unknown or already running. |
+| `GET /api/v1/ui/badges` | Counts for the sidebar: `queue`, `review`, `albums` (held). |
 
 ## Command line
 
@@ -216,6 +250,7 @@ trawlerr get --file wanted.txt                   # one "Artist - Title" per line
 trawlerr get --review "The Example Band - Night Drive"   # choose the file yourself, then keep or reject it
 trawlerr cleanup                                 # what the lifecycle policy makes of tracks
 trawlerr albums                                  # album upgrades waiting at the tracker gate
+trawlerr set-password                            # for the web UI
 trawlerr check-config
 ```
 
@@ -233,6 +268,7 @@ See [config.example.toml](config.example.toml). The config lives at
 pip install -e ".[musefs,test]"
 pytest            # unit and end-to-end tests (fake slskd and Navidrome; real musefs if available)
 ruff check src tests
+mypy                # the typed modules listed in pyproject.toml
 ```
 
 The end-to-end test uses a real `musefs` binary (`MUSEFS_BIN`, or a musefs

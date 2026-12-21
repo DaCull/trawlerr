@@ -1,0 +1,137 @@
+"""The web UI's side of the HTTP server: its static files, signing in and out, and
+working out who a request is from (an API key, a session cookie, or, if allowed,
+a local address)."""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+from http.cookies import SimpleCookie
+from importlib import resources
+from typing import Any
+
+from .auth import COOKIE
+
+STATIC = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "app.css": "text/css; charset=utf-8",
+    "logo.svg": "image/svg+xml",
+}
+# the page loads only its own files, and nothing may frame it
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+CSRF_HEADER = "X-Trawlerr-Request"  # the page sends it with every change; another site's form can't
+
+
+def session_token(handler: Any) -> str | None:
+    raw = handler.headers.get("Cookie")
+    if not raw:
+        return None
+    try:
+        morsel = SimpleCookie(raw).get(COOKIE)
+    except Exception:  # noqa: BLE001 - a malformed cookie header is just no session
+        return None
+    return morsel.value if morsel else None
+
+
+def is_local(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
+def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None, str]:
+    """(name, how): how is "key", "session", "local" or "" (nobody)."""
+    given = handler.headers.get("X-Api-Key") or (query.get("apikey") or [""])[0]
+    if given and app.api_key and hmac.compare_digest(given.encode(), app.api_key.encode()):
+        return "api", "key"
+    if not app.cfg.web.enabled:
+        return None, ""
+    user = app.auth.check(session_token(handler))
+    if user:
+        return user, "session"
+    if app.cfg.web.local_no_auth and is_local(handler.client_address[0]):
+        return app.auth.username(), "local"
+    return None, ""
+
+
+def serve_static(handler: Any, app: Any, path: str) -> None:
+    name = "index.html" if path in ("/", "/index.html") else path.removeprefix("/web/")
+    if not app.cfg.web.enabled or name not in STATIC:
+        handler._send(404, {"error": "not found"})
+        return
+    body = (resources.files("trawlerr") / "web" / name).read_bytes()
+    handler.send_response(200)
+    handler.send_header("Content-Type", STATIC[name])
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    if name == "index.html":
+        handler.send_header("Content-Security-Policy", CSP)
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _cookie(token: str, max_age: int) -> str:
+    return f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+
+
+def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, list[str]]) -> None:
+    if not app.cfg.web.enabled:
+        handler._send(404, {"error": "the web UI is turned off"})
+        return
+    if path == "/api/v1/me" and method == "GET":
+        name, how = who(handler, app, query)
+        handler._send(
+            200,
+            {
+                "signed_in": bool(name),
+                "username": name if how != "key" else None,
+                "how": how,
+                "password_set": app.auth.has_password(),
+            },
+        )
+        return
+    if path == "/api/v1/login" and method == "POST":
+        length = min(int(handler.headers.get("Content-Length") or 0), 10_000)
+        try:
+            body = json.loads(handler.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            body = {}
+        if not app.auth.has_password():
+            handler._send(409, {"error": "no password set yet: run trawlerr set-password"})
+            return
+        address = handler.client_address[0]
+        if app.auth.blocked(address):
+            handler._send(429, {"error": "too many wrong passwords: wait a few minutes"})
+            return
+        token = app.auth.login(str(body.get("username", "")), str(body.get("password", "")), address)
+        if not token:
+            handler._send(401, {"error": "wrong username or password"})
+            return
+        payload = json.dumps({"username": app.auth.username()}).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.send_header("Set-Cookie", _cookie(token, int(app.auth.session_s)))
+        handler.end_headers()
+        handler.wfile.write(payload)
+        return
+    if path == "/api/v1/logout" and method == "POST":
+        app.auth.logout(session_token(handler))
+        payload = b"{}"
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", "2")
+        handler.send_header("Set-Cookie", _cookie("", 0))
+        handler.end_headers()
+        handler.wfile.write(payload)
+        return
+    handler._send(404, {"error": "not found"})

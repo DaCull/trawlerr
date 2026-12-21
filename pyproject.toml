@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trawlerr"
-version = "0.5.2"
+version = "0.6.0"
 description = "Fetches individual tracks from Soulseek (via slskd) for bots and playlists"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,7 @@ dependencies = []
 # The musefs library backend (registering fetched files in a musefs store).
 musefs = ["python-musefs @ git+https://github.com/DaCull/musefs@fork/v1.3.1-dacull.1#subdirectory=contrib/python-musefs"]
 test = ["pytest>=8"]
+dev = ["pytest>=8", "ruff", "mypy"]
 
 [project.scripts]
 trawlerr = "trawlerr.cli:main"
@@ -21,9 +22,19 @@ trawlerr = "trawlerr.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+trawlerr = ["web/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.mypy]
+# Typed progressively: add a module here once it has full type hints.
+files = ["src/trawlerr/auth.py", "src/trawlerr/status.py", "src/trawlerr/web.py"]
+strict = true
+follow_imports = "silent"
+ignore_missing_imports = true

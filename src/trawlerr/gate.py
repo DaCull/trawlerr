@@ -55,6 +55,7 @@ class Gate:
         self.cfg, self.mb, self.lidarr, self.now = cfg, mb, lidarr, now
         self.lifecycle = None  # set by App
         self._stop = threading.Event()
+        self.last_run = None
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -319,6 +320,7 @@ class Gate:
                     self.poll()
                 except Exception:
                     log.exception("following album requests failed")
+                self.last_run = time.time()
 
         if self.lidarr:
             threading.Thread(target=loop, name="gate", daemon=True).start()
