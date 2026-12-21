@@ -7,6 +7,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import re
 from http.cookies import SimpleCookie
 from importlib import resources
 from typing import Any
@@ -46,11 +47,18 @@ def is_local(address: str) -> bool:
     return ip.is_private or ip.is_loopback
 
 
+def _same(given: str, key: str) -> bool:
+    return bool(given and key) and hmac.compare_digest(given.encode(), key.encode())
+
+
 def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None, str]:
-    """(name, how): how is "key", "session", "local" or "" (nobody)."""
+    """(name, how): how is "key" (the admin key), "fetch" (the bots' key), "session",
+    "local" or "" (nobody)."""
     given = handler.headers.get("X-Api-Key") or (query.get("apikey") or [""])[0]
-    if given and app.api_key and hmac.compare_digest(given.encode(), app.api_key.encode()):
+    if _same(given, app.api_key):
         return "api", "key"
+    if _same(given, app.cfg.server.fetch_api_key):
+        return "bot", "fetch"
     if not app.cfg.web.enabled:
         return None, ""
     user = app.auth.check(session_token(handler))
@@ -59,6 +67,20 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
     if app.cfg.web.local_no_auth and is_local(handler.client_address[0]) and not forwarded(handler):
         return app.auth.username(), "local"
     return None, ""
+
+
+# What the fetch key may do: read, ask for tracks, answer its reviews (including
+# rejecting a wrong download). Everything else (approving albums onto the tracker
+# account, removing files, unblocking, retagging, tasks, settings) needs the admin
+# key or someone signed in.
+FETCH_POSTS = (re.compile(r"/api/v1/requests"), re.compile(r"/api/v1/requests/[0-9a-f]+/tracks/[0-9]+"))
+ADMIN_ONLY_GETS = ("/api/v1/system/settings",)
+
+
+def fetch_may(method: str, path: str) -> bool:
+    if method == "GET":
+        return path not in ADMIN_ONLY_GETS
+    return method == "POST" and any(p.fullmatch(path) for p in FETCH_POSTS)
 
 
 PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")

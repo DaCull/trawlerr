@@ -11,7 +11,8 @@ DEFAULT_PATH = "/config/trawlerr.toml"
 class Server:
     host: str = "0.0.0.0"
     port: int = 7979
-    api_key: str = ""
+    api_key: str = ""  # the admin key: everything
+    fetch_api_key: str = ""  # for bots: read, ask for tracks, answer reviews; nothing else
     database: str = "/config/trawlerr.db"
 
 
@@ -142,6 +143,7 @@ class Config:
 
 SECRETS_FROM_ENV = {
     ("server", "api_key"): "TRAWLERR_API_KEY",
+    ("server", "fetch_api_key"): "TRAWLERR_FETCH_API_KEY",
     ("slskd", "api_key"): "TRAWLERR_SLSKD_API_KEY",
     ("navidrome", "api_key"): "TRAWLERR_NAVIDROME_API_KEY",
     ("lidarr", "api_key"): "TRAWLERR_LIDARR_API_KEY",
@@ -198,6 +200,10 @@ def problems(cfg):
     out = []
     if len(cfg.server.api_key) < 16:
         out.append("server.api_key must be set (16+ characters)")
+    if cfg.server.fetch_api_key and len(cfg.server.fetch_api_key) < 16:
+        out.append("server.fetch_api_key must be 16+ characters (or empty)")
+    if cfg.server.fetch_api_key and cfg.server.fetch_api_key == cfg.server.api_key:
+        out.append("server.fetch_api_key must differ from server.api_key")
     if not cfg.slskd.api_key:
         out.append("slskd.api_key must be set")
     if not cfg.navidrome.api_key:

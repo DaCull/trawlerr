@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.8, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.9, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -237,6 +237,14 @@ TLS. Prefer the `X-Api-Key` header to `?apikey=`: URLs end up in proxy logs
 ## API (v1)
 
 Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`), or a web UI session (whose changes must also send the header `X-Trawlerr-Request: 1`).
+
+There are two keys. `[server] api_key` is the admin key: it can do everything.
+`[server] fetch_api_key` (optional) is for bots: it can read anything except the
+settings, ask for tracks (`POST /api/v1/requests`) and answer them (`POST
+/api/v1/requests/{id}/tracks/{n}`, including rejecting a wrong download).
+Approving albums onto the tracker account, removing files, unblocking, attaching
+recordings, reading signals and running tasks answer `403` to it. Give bots the
+fetch key, so a bot can never get past the tracker gate.
 
 | Method and path | What it does |
 | --- | --- |

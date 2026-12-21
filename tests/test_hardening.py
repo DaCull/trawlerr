@@ -102,3 +102,45 @@ def test_the_database_runs_in_wal_mode(tmp_path):
     assert jobs.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert sqlite3.connect(tmp_path / "j.db").execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     jobs.shutdown()
+
+
+FETCH = "f" * 20
+
+
+def test_the_fetch_key_asks_and_answers_but_decides_nothing_else(web):  # noqa: F811
+    app, base = web
+    app.cfg.server.fetch_api_key = FETCH
+    bot, admin = {"X-Api-Key": FETCH}, {"X-Api-Key": KEY}
+    # allowed: reading, asking, answering
+    assert req(base, "/api/v1/queue", headers=bot)[0] == 200
+    assert req(base, "/api/v1/albums", headers=bot)[0] == 200
+    status, _, body = req(base, "/api/v1/requests", "POST", {"tracks": [{"mbid": "x" * 36}]}, bot)
+    assert status in (202, 400)  # reached the route
+    assert req(base, "/api/v1/requests/abc/tracks/1", "POST", {"action": "cancel"}, bot)[0] == 404  # reached it
+    assert json.loads(req(base, "/api/v1/me", headers=bot)[2])["how"] == "fetch"
+    # refused: everything that decides
+    for method, path, body in (
+        ("POST", "/api/v1/albums/abc123", {"action": "approve"}),
+        ("POST", "/api/v1/lifecycle/cleanup", {"remove": ["x"]}),
+        ("POST", "/api/v1/lifecycle/blocks", {"action": "unblock", "user": "me", "artist": "a", "title": "t"}),
+        ("POST", "/api/v1/library/loose/tracks/0123456789", {"mbid": "x"}),
+        ("POST", "/api/v1/lifecycle/sync", {}),
+        ("POST", "/api/v1/system/tasks/sweep", {}),
+        ("GET", "/api/v1/system/settings", None),
+    ):
+        status, _, out = req(base, path, method, body, bot)
+        assert status == 403 and b"admin key" in out, path
+    assert req(base, "/api/v1/system/settings", headers=admin)[0] == 200  # the admin key still can
+    app.cfg.server.fetch_api_key = ""
+    assert req(base, "/api/v1/queue", headers=bot)[0] == 401  # no fetch key set: it's just wrong
+
+
+def test_fetch_key_settings():
+    from trawlerr.config import problems
+
+    cfg = Config()
+    cfg.server.api_key = KEY
+    cfg.server.fetch_api_key = "short"
+    assert any("fetch_api_key must be 16+" in p for p in problems(cfg))
+    cfg.server.fetch_api_key = KEY
+    assert any("must differ" in p for p in problems(cfg))
