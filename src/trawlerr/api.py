@@ -193,6 +193,24 @@ def make_handler(app):
                     if not app.keys.revoke(m.group(1)):
                         return self._send(404, {"error": "no such key, or it's revoked already"})
                     return self._send(200, app.keys.get(m.group(1)))
+                if method == "GET" and path == "/api/v1/settings":
+                    ov = app.overrides
+                    return self._send(200, {"settings": ov.view(), "problems": ov.problems})
+                if method == "POST" and path == "/api/v1/settings":
+                    if not web.is_admin(how):
+                        return self._send(403, {"error": "only an admin can change settings"})
+                    body = self._body(100_000)
+                    section, key = body.get("section"), body.get("key")
+                    if not isinstance(section, str) or not isinstance(key, str):
+                        raise ValueError('expected {"section", "key", "value"} or {"section", "key", "reset": true}')
+                    if body.get("reset"):
+                        value = app.overrides.reset(section, key)
+                    elif "value" in body:
+                        by = name if how in ("session", "local") else "API key"
+                        value = app.overrides.set(section, key, body["value"], by)
+                    else:
+                        raise ValueError('expected "value", or "reset": true')
+                    return self._send(200, {"section": section, "key": key, "value": value})
                 if method == "GET" and path == "/api/v1/system/settings":
                     return self._send(200, app.settings())
                 if method == "GET" and path == "/api/v1/lifecycle/removed":

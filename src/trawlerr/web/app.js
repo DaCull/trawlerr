@@ -653,7 +653,7 @@ function kv(title, values, labels = {}, keys = null) {
   });
   return [h("h2", {}, title), h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, rows)))];
 }
-const READONLY = () => h("div", { class: "banner info" }, "Read-only for now: settings live in trawlerr.toml (see the README). Change them there and restart trawlerr.");
+const READONLY = () => h("div", { class: "banner info" }, "Connections, keys and users are set in trawlerr.toml (see the README): change them there and restart trawlerr. The gate and lifecycle settings can be changed on their own pages.");
 
 async function pageGeneral() {
   const s = await settings();
@@ -681,40 +681,143 @@ function matrix(rules, conditions) {
       used.map((c) => h("td", { class: c in r.when ? "" : "dim" }, c in r.when ? show(r.when[c]) : "·")),
       h("td", {}, h("span", { class: `verdict ${r.then}` }, r.then)))))));
 }
+// -- editable settings: changes kept by trawlerr over trawlerr.toml ------------------------------------
+const CHOICE_TEXT = {
+  hold: { all: "All: every request waits for the admin", others: "Others: only other users' requests wait", none: "None: nothing waits (the caps still apply)" },
+  loose_after_upgrade: { propose: "Propose it in Cleanup", remove: "Remove it automatically", keep: "Keep it" },
+  combine: { any: "when any user's rules say so", all: "only when every user's rules say so", never: "never" },
+};
+function sameValue(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function fileText(row) {
+  const v = row.file;
+  if (row.kind === "combine") return Object.entries(v).map(([k, x]) => `${k} ${x}`).join(", ");
+  if (row.kind === "bool") return v ? "on" : "off";
+  if (row.kind === "list") return v.length ? v.join(", ") : "(none)";
+  if (row.kind === "user") return v || "(the first user)";
+  return String(v);
+}
+
+// One form of changeable settings. `rows` from GET /api/v1/settings; `meta[key]` = {label, help}.
+function settingsForm(rows, meta, users) {
+  const fields = [];
+  const id = `settings-${rows[0]?.section || "x"}`;
+  const save = h("button", { class: "btn primary", type: "submit", form: id, disabled: true }, "Save Changes");
+  const form = h("form", { class: "settings", id });
+  const refresh = () => { save.disabled = !fields.some((f) => !sameValue(f.read(), f.row.value)); };
+  for (const row of rows) {
+    const m = meta[row.key] || { label: row.key };
+    let control, read;
+    if (row.kind === "bool") {
+      control = h("input", { type: "checkbox", checked: row.value });
+      read = () => control.checked;
+    } else if (row.kind === "int" || row.kind === "number") {
+      control = h("input", { class: "in num", type: "number", min: String(row.min ?? 0), step: row.kind === "int" ? "1" : "0.5", value: String(row.value), required: true });
+      read = () => (control.value === "" ? NaN : row.kind === "int" ? Number.parseInt(control.value, 10) : Number(control.value));
+    } else if (row.kind === "choice" || row.kind === "user") {
+      const opts = row.kind === "user" ? ["", ...users] : row.choices;
+      control = h("select", { class: "in" }, opts.map((o) => h("option", { value: o, selected: o === row.value },
+        row.kind === "user" ? (o || `The first user (${users[0] || "?"})`) : (CHOICE_TEXT[row.key]?.[o] || o))));
+      read = () => control.value;
+    } else if (row.kind === "list") {
+      control = h("input", { class: "in", value: row.value.join(", "), placeholder: row.key === "read_libraries" ? "all libraries" : "" });
+      read = () => control.value.split(",").map((x) => x.trim()).filter(Boolean);
+    } else if (row.kind === "combine") {
+      const sel = {};
+      control = h("div", { class: "combine" }, Object.entries(row.value).map(([verdict, how]) => {
+        sel[verdict] = h("select", { class: "in", "aria-label": verdict }, row.choices.map((o) => h("option", { value: o, selected: o === how }, CHOICE_TEXT.combine[o] || o)));
+        return h("label", {}, h("span", { class: `verdict ${verdict}` }, verdict), sel[verdict]);
+      }));
+      read = () => Object.fromEntries(Object.entries(sel).map(([k, el]) => [k, el.value]));
+    }
+    control.addEventListener("input", refresh);
+    control.addEventListener("change", refresh);
+    const err = h("p", { class: "err" });
+    const badge = row.source === "ui" ? h("span", { class: "state info" }, `Changed here${row.changed_by ? ` by ${row.changed_by}` : ""}`)
+      : row.source === "ignored" ? h("span", { class: "state bad" }, "Changed here, not valid with this file: the file's value is used") : null;
+    const reset = row.source !== "file" ? h("button", { class: "linkish", type: "button", onclick: async () => {
+      try { await api("/api/v1/settings", { method: "POST", body: { section: row.section, key: row.key, reset: true } }); toast(`${m.label}: back to the file's value`); }
+      catch (e) { toast(e.message, true); }
+      render();
+    } }, "Reset to file") : null;
+    fields.push({ row, read, err, label: m.label });
+    form.append(h("div", { class: "setting" },
+      h("div", { class: "what" }, h("label", {}, m.label), m.help ? h("p", { class: "note" }, m.help) : null),
+      h("div", { class: "how" }, control, err,
+        h("div", { class: "src" }, badge, row.source !== "file" ? h("span", { class: "dim" }, `File: ${fileText(row)}`) : null, reset))));
+  }
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    let saved = 0, failed = 0;
+    for (const f of fields) {
+      f.err.textContent = "";
+      const value = f.read();
+      if (sameValue(value, f.row.value)) continue;
+      try { await api("/api/v1/settings", { method: "POST", body: { section: f.row.section, key: f.row.key, value } }); saved++; }
+      catch (ex) { f.err.textContent = ex.message; failed++; }
+    }
+    if (failed) { toast(`${failed} setting${failed === 1 ? "" : "s"} not saved: see the red notes`, true); if (saved) toast(`${saved} saved`); return; }
+    toast(`Saved ${saved} setting${saved === 1 ? "" : "s"}: in effect now`);
+    render();
+  });
+  return { form, save };
+}
+
+async function editable(section) {
+  const [{ settings: rows, problems }, s] = await Promise.all([api("/api/v1/settings"), settings()]);
+  return { rows: rows.filter((r) => r.section === section), problems, s, users: (s.users || []).map((u) => u.name) };
+}
+const EDIT_NOTE = () => h("p", { class: "note" }, "Changes are kept by trawlerr, over trawlerr.toml, and take effect at once. Reset to file goes back to the file's value. Connections and keys are set in the file.");
+function problemBanner(problems) {
+  return problems.length ? h("div", { class: "banner" }, h("div", { class: "two" }, h("span", {}, "Some settings changed here aren't used, because the file changed:"), problems.map((p) => h("span", { class: "sub" }, p)))) : null;
+}
+
+const LIFECYCLE_META = {
+  signals_every_s: { label: "Read Navidrome's signals every (seconds)", help: "Stars, ratings, plays and playlists. 300 or more." },
+  playlist_active_days: { label: "A playlist is active for (days)", help: "After the last play of anything in it." },
+  read_libraries: { label: "Libraries signals are read from", help: "Names, separated by commas. Empty: all of them." },
+  judge_libraries: { label: "Libraries judged and reported", help: "Only loose tracks are ever removed." },
+  combine: { label: "With several users", help: "When a verdict holds for the track as a whole." },
+};
 async function pageLifecycle() {
-  const s = await settings();
+  const { rows, problems, s, users } = await editable("lifecycle");
   const p = s.policy, d = p.default;
-  const combineRows = Object.entries(d.combine).map(([v, how]) => h("tr", {}, h("th", { scope: "row" }, h("span", { class: `verdict ${v}` }, v)),
-    h("td", {}, { any: "when any user's rules say so", all: "only when every user's rules say so", never: "never" }[how] || how)));
+  const { form, save } = settingsForm(rows, LIFECYCLE_META, users);
   return [
-    head("Lifecycle", "How each loose track is judged from Navidrome's signals"),
-    READONLY(),
-    h("p", { class: "note" }, "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. Libraries: read ", show(p.libraries.read), ", judged ", show(p.libraries.judged), ", removable ", show(p.libraries.removable), `. A playlist counts as active when something in it was played in the last ${d.playlist_active_days} days.`),
-    h("h2", {}, "Rules"), matrix(d.rules, d.conditions),
+    head("Lifecycle", "How each loose track is judged from Navidrome's signals", save),
+    problemBanner(problems),
+    form,
+    EDIT_NOTE(),
+    h("h2", {}, "Rules"),
+    h("p", { class: "note" }, "Each user's signals go through the rules from the top; the first rule that matches gives that user's verdict. Block is per user. The rules are edited in trawlerr.toml for now; editing them here comes next."),
+    matrix(d.rules, d.conditions),
     Object.entries(p.users || {}).map(([u, rules]) => [h("h2", {}, `${u}'s own rules`), matrix(rules, d.conditions)]),
-    h("h2", {}, "Several users"),
-    h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, combineRows))),
     h("details", { class: "more" }, h("summary", {}, "What the conditions mean"),
       h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, Object.entries(d.conditions).map(([c, what]) => h("tr", {}, h("th", { scope: "row" }, COND_LABEL[c] || c), h("td", {}, h("code", {}, c), " ", what))))))),
   ];
 }
+
+const GATE_META = {
+  hold: { label: "Which requests wait for approval" },
+  hold_flagged: { label: "Live and compilation picks always wait", help: "Whatever the setting above says." },
+  admin: { label: "Admin", help: "The tracker account holder: the one who approves." },
+  per_day: { label: "Albums a day", help: "0: no cap." },
+  per_week: { label: "Albums a week", help: "0: no cap." },
+  size_per_day_gb: { label: "Size budget a day (GB)", help: "Counted from what Lidarr grabbed. 0: no budget." },
+  size_per_week_gb: { label: "Size budget a week (GB)", help: "0: no budget." },
+  search_timeout_days: { label: "Give up searching after (days)" },
+  poll_minutes: { label: "Follow Lidarr every (minutes)" },
+  loose_after_upgrade: { label: "The loose copy, once the album is in" },
+};
 async function pageGate() {
-  const s = await settings();
-  const g = s.gate;
-  const labels = {
-    hold: "Which requests wait for approval", hold_flagged: "Live and compilation picks always wait", per_day: "Albums a day", per_week: "Albums a week",
-    size_per_day_gb: "Size budget a day (GB)", size_per_week_gb: "Size budget a week (GB)",
-    loose_after_upgrade: "Loose copy after an upgrade", poll_minutes: "Follow Lidarr every (minutes)", search_timeout_days: "Give up searching after (days)", admin: "Admin (tracker account holder)",
-  };
-  const hold = { all: "all (every request waits for the admin)", others: "others (only other users' requests wait)", none: "none (nothing waits, within the caps)" };
-  const after = { propose: "propose it in Cleanup", remove: "remove it automatically", keep: "keep it" };
-  const shown = { ...g, hold: hold[g.hold] || g.hold, loose_after_upgrade: after[g.loose_after_upgrade] || g.loose_after_upgrade, admin: s.admin || g.admin, per_day: g.per_day || "no cap", per_week: g.per_week || "no cap", size_per_day_gb: g.size_per_day_gb || "no budget", size_per_week_gb: g.size_per_week_gb || "no budget" };
+  const { rows, problems, s, users } = await editable("gate");
+  const { form, save } = settingsForm(rows, GATE_META, users);
   return [
-    head("Gate", "Album upgrades on the private-tracker account"),
-    READONLY(),
+    head("Gate", "Album upgrades on the private-tracker account", save),
     h("div", { class: "banner" }, "Album requests download on the admin's private-tracker account. Keep approvals on unless you're sure: trackers forbid account sharing and count ratio."),
-    kv("Tracker gate", shown, labels, Object.keys(labels)),
-    kv("Lidarr", s.lidarr),
+    problemBanner(problems),
+    form,
+    EDIT_NOTE(),
+    kv("Lidarr (set in the file)", s.lidarr),
   ];
 }
 
