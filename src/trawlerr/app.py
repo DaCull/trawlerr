@@ -1,6 +1,7 @@
 """Wiring: build the backends from the config and hold them together."""
 
 from .acquire import Acquirer
+from .auth import Auth
 from .gate import Gate
 from .jobs import Jobs
 from .library import make_library
@@ -48,6 +49,7 @@ class App:
             cfg, self.mb, lidarr, cfg.server.database, **({"now": acquirer_kw["now"]} if "now" in acquirer_kw else {})
         )
         self.gate.lifecycle, self.lifecycle.gate = self.lifecycle, self.gate
+        self.auth = Auth(cfg.server.database, cfg.web.session_days)
         self.acquirer.blocked = self.lifecycle.blocked
 
     def recordings(self, artist, title, limit=10, album=None):

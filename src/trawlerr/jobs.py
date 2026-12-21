@@ -74,6 +74,7 @@ class Jobs:
         self.review_window_s, self.review_window_max_s = review_window_s, review_window_max_s
         self.queue_wait_s, self.queue_wait_max_s = queue_wait_s, queue_wait_max_s
         self.remembered = remembered
+        self.last_sweep, self.sweep_every = None, SWEEP_S
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
         self._stop = threading.Event()
         if remembered is not None:
@@ -338,12 +339,15 @@ class Jobs:
         return moved
 
     def start_sweeper(self, every=SWEEP_S):
+        self.sweep_every = every
+
         def loop():
             while not self._stop.wait(every):
                 try:
                     self.sweep()
                 except Exception:
                     log.exception("sweep failed")
+                self.last_sweep = time.time()
 
         threading.Thread(target=loop, name="sweep", daemon=True).start()
 
@@ -405,6 +409,34 @@ class Jobs:
             "SELECT * FROM items WHERE state = 'fetched' AND updated >= ? ORDER BY updated LIMIT ?", (since, limit)
         )
         return [{"fetched_at": r["updated"], **self._item(r)} for r in rows]
+
+    def active(self, limit=500):
+        """Tracks not finished yet, oldest first: [{job, client, user, updated, ...}]."""
+        rows = self._query(
+            "SELECT i.*, j.client FROM items i JOIN jobs j ON j.id = i.job_id "
+            f"WHERE i.state NOT IN ({', '.join('?' * len(FINAL))}) ORDER BY i.updated LIMIT ?",
+            (*FINAL, limit),
+        )
+        return [self._listed(r) for r in rows if self._state(r) not in FINAL]
+
+    def history(self, limit=100, before=None):
+        """Finished tracks, newest first; `before` (a time) pages back."""
+        rows = self._query(
+            "SELECT i.*, j.client FROM items i JOIN jobs j ON j.id = i.job_id "
+            f"WHERE i.state IN ({', '.join('?' * len(FINAL))}) AND i.updated < ? ORDER BY i.updated DESC LIMIT ?",
+            (*FINAL, before or float("inf"), limit),
+        )
+        return [self._listed(r) for r in rows]
+
+    def _listed(self, r):
+        ctx = json.loads(r["ctx"] or "{}")
+        return {
+            "job": r["job_id"],
+            "client": r["client"],
+            "user": ctx.get("user"),
+            "updated": r["updated"],
+            **self._item(r),
+        }
 
     def song_ids_by_path(self):
         """{file path: Navidrome song ID} for tracks trawlerr fetched (newest wins)."""

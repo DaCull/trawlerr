@@ -95,6 +95,7 @@ class Lifecycle:
         self.cfg, self.navidrome, self.library, self.jobs, self.now = cfg, navidrome, library, jobs, now
         self.remembered = None  # set by App: the request wordings that fetched each loose file
         self.gate = None  # set by App: album upgrades
+        self.last_run = None
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -214,6 +215,11 @@ class Lifecycle:
                 (user, started, len(songs), len(playlists), json.dumps(libraries)),
             )
 
+    def library_counts(self):
+        """[(library, songs)] as last read from Navidrome."""
+        with self.lock:
+            return [tuple(r) for r in self.conn.execute("SELECT library, count(*) FROM nd_songs GROUP BY library")]
+
     def last_syncs(self):
         with self.lock:
             rows = [dict(r) for r in self.conn.execute("SELECT * FROM nd_sync ORDER BY user")]
@@ -230,6 +236,7 @@ class Lifecycle:
                     self.sync()
                 except Exception:
                     log.exception("signals sync failed")
+                self.last_run = time.time()
                 if self._stop.wait(max(self.cfg.lifecycle.signals_every_s, 300)):
                     return
 

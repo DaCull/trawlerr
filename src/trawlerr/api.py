@@ -1,13 +1,13 @@
-"""The HTTP API (v1). Every route but /health needs the X-Api-Key header (or ?apikey=)."""
+"""The HTTP API (v1), and the web UI. Every API route but /health needs the X-Api-Key
+header (or ?apikey=), or the web UI's session; the UI's own files are public."""
 
-import hmac
 import json
 import logging
 import re
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__
+from . import __version__, status, web
 from .jobs import Conflict
 
 log = logging.getLogger("trawlerr")
@@ -28,19 +28,39 @@ def make_handler(app):
             self.end_headers()
             self.wfile.write(body)
 
-        def _authorised(self, query):
-            given = self.headers.get("X-Api-Key") or (query.get("apikey") or [""])[0]
-            return bool(app.api_key) and hmac.compare_digest(given.encode(), app.api_key.encode())
-
         def _route(self, method):
             url = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(url.query)
-            path = url.path.rstrip("/")
+            path = url.path.rstrip("/") or "/"
+            if method == "GET" and not path.startswith("/api/"):
+                return web.serve_static(self, app, path)
             if method == "GET" and path == "/api/v1/health":
                 return self._send(200, {"status": "ok", "version": __version__})
-            if not self._authorised(query):
-                return self._send(401, {"error": "missing or wrong API key"})
+            if path in ("/api/v1/me", "/api/v1/login", "/api/v1/logout"):
+                return web.auth_route(self, app, method, path, query)
+            name, how = web.who(self, app, query)
+            if not name:
+                return self._send(401, {"error": "missing or wrong API key, or not signed in"})
+            if method == "POST" and how in ("session", "local") and self.headers.get(web.CSRF_HEADER) != "1":
+                return self._send(403, {"error": f"changes from the web UI need the {web.CSRF_HEADER} header"})
             try:
+                if method == "GET" and path == "/api/v1/queue":
+                    return self._send(200, {"tracks": app.jobs.active()})
+                if method == "GET" and path == "/api/v1/history":
+                    before = float((query.get("before") or ["0"])[0]) or None
+                    limit = max(1, min(500, int((query.get("limit") or ["100"])[0])))
+                    return self._send(200, {"tracks": app.jobs.history(limit, before)})
+                if method == "GET" and path == "/api/v1/system/status":
+                    return self._send(
+                        200, {"health": status.health(app), "tasks": status.tasks(app), "about": status.about(app)}
+                    )
+                m = re.fullmatch(r"/api/v1/system/tasks/([a-z]+)", path)
+                if method == "POST" and m:
+                    if not status.run_task(app, m.group(1)):
+                        return self._send(409, {"error": "no such task, or it's running already"})
+                    return self._send(202, {"started": m.group(1)})
+                if method == "GET" and path == "/api/v1/ui/badges":
+                    return self._send(200, status.badges(app))
                 if method == "POST" and path == "/api/v1/requests":
                     length = int(self.headers.get("Content-Length") or 0)
                     if length > 1_000_000:
