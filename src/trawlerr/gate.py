@@ -201,8 +201,9 @@ class Gate:
         return unplaced
 
     def decide(self, ids, action, by="admin", note=None):
-        """approve or reject requests; "<id>/<n>" approves alternative n instead.
-        Returns {"done": [...], "refused": {id: why}}."""
+        """approve or reject requests; "<id>/<n>" approves alternative n instead;
+        send_now sends an approved request to Lidarr past the caps (an admin's call:
+        the caller checks who may). Returns {"done": [...], "refused": {id: why}}."""
         done, refused = [], {}
         for ref in ids:
             rid, _, option = str(ref).partition("/")
@@ -223,6 +224,20 @@ class Gate:
                 refused[rid] = "no such album request"
             elif action == "approve" and r["state"] in ("held", "rejected"):
                 r.update(state="approved", decided=self.now(), decided_by=by, note=note)
+                self._save(r)
+                done.append(rid)
+            elif action == "send_now" and r["state"] == "approved":
+                # past the caps, by the admin's say-so; it still counts toward them
+                if not self.lidarr:
+                    refused[rid] = "no Lidarr configured"
+                    continue
+                try:
+                    self._send(r)
+                except Exception as e:  # noqa: BLE001
+                    refused[rid] = f"Lidarr: {e}"
+                    continue
+                r = self.get(rid) or r
+                r.update(decided_by=by, note=f"sent past the caps by {by}")
                 self._save(r)
                 done.append(rid)
             elif action == "reject" and r["state"] in ("held", "approved"):

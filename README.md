@@ -159,7 +159,9 @@ requests wait for the admin whatever `hold` says (`hold_flagged`, on by default)
 `[gate] hold`: `all` (every request waits for approval; the default), `others`
 (requests the admin's own signals didn't trigger wait) or `none`. Approved requests
 go to Lidarr within `per_day` (5) and `per_week` (25) albums, and within a size
-budget: once the albums Lidarr has grabbed in the last 24 hours add up to
+budget (an admin can send one waiting album past both with **Send now** on the
+Albums page, `trawlerr albums --send-now ID` or `{"action": "send_now"}`; it still
+counts toward them): once the albums Lidarr has grabbed in the last 24 hours add up to
 `size_per_day_gb` (15), or in 7 days to `size_per_week_gb` (60), nothing more goes
 until older ones leave the window (0 turns a budget off). The size is only known
 once Lidarr has picked a release, so the budget can be overshot by the album that

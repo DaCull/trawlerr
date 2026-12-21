@@ -172,6 +172,24 @@ def test_caps(gate):
     assert g.room() is None
 
 
+def test_send_now_goes_past_the_caps(gate):
+    g, lid, cfg, _ = gate
+    cfg.gate.hold, cfg.gate.per_day, cfg.gate.per_week = "none", 1, 0
+    lid._new("rg-1")
+    lid._new("rg-2")
+    g.run([upgrade("/dl/1", "rec-1"), upgrade("/dl/2", "rec-2")])
+    waiting = next(r for r in g.requests() if r["state"] == "approved")
+    assert waiting["note"].startswith("waiting for room") and g.room() == 0
+    out = g.decide([waiting["id"]], "send_now", "cullen")
+    r = g.get(waiting["id"])
+    assert out["done"] == [waiting["id"]] and r["state"] == "searching" and r["note"] == "sent past the caps by cullen"
+    assert g.usage()["day"]["albums"] == 2  # still counts toward the caps
+    assert g.decide([waiting["id"]], "send_now", "cullen")["refused"]  # only an approved, unsent one
+    held = {**r, "id": "h1", "releasegroup": "rg-9", "state": "held", "sent": None}
+    g._save(held)
+    assert g.decide(["h1"], "send_now", "cullen")["refused"]["h1"] == "it's held"
+
+
 def test_the_size_budget(gate):
     g, lid, cfg, clock = gate
     cfg.gate.hold, cfg.gate.per_day, cfg.gate.per_week = "none", 0, 0
