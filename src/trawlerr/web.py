@@ -90,6 +90,13 @@ def is_admin(how: str) -> bool:
     return how in ("key", "session", "local")
 
 
+def may_manage(how: str) -> bool:
+    """May this identity make or revoke keys and change settings? Only someone signed
+    in, or an admin key: never local_no_auth, or any device on the network could mint
+    a key that works from elsewhere."""
+    return how in ("key", "session")
+
+
 def fetch_may(method: str, path: str) -> bool:
     if method == "GET":
         return path not in ADMIN_ONLY_GETS

@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.13, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.14, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -272,7 +272,15 @@ name one of them on every request, check and block lookup; and each can be revok
 on its own (`trawlerr keys --revoke ID`). Keys are stored hashed and shown once,
 when made. `GET /api/v1/keys`, `POST /api/v1/keys` (`{"name", "scope"?, "users"?}`,
 answers with the key) and `POST /api/v1/keys/{id}` (`{"action": "revoke"}`) are for
-admins. The two keys in the config keep working beside named keys.
+admins. The two keys in the config keep working beside named keys. Every request
+records which key made it, and a fetch key (the config's or a named one) can only
+answer requests it made. Only fetch keys can be limited to users.
+
+Making or revoking keys and changing settings need someone signed in, or an admin
+key: never `local_no_auth`, or any device on the network could make a key that
+works from elsewhere. When the tracker gate is set looser than its defaults
+(approvals off, live and compilation picks not held, no album cap or no size
+budget), the Albums and Gate pages say so and trawlerr logs it at startup.
 
 | Method and path | What it does |
 | --- | --- |

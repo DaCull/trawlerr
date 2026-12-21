@@ -190,6 +190,31 @@ def test_send_now_goes_past_the_caps(gate):
     assert g.decide(["h1"], "send_now", "cullen")["refused"]["h1"] == "it's held"
 
 
+def test_risky_gate_settings_are_named(gate):
+    g, _, cfg, _ = gate
+    assert g.risks() == []  # the defaults
+    cfg.gate.hold, cfg.gate.hold_flagged = "none", False
+    cfg.gate.per_day = cfg.gate.per_week = 0
+    cfg.gate.size_per_day_gb = cfg.gate.size_per_week_gb = 0
+    assert [r["key"] for r in g.risks()] == ["hold", "hold_flagged", "per_day", "size_per_day_gb"]
+    cfg.gate.per_week = 25  # one count cap is enough
+    assert "per_day" not in [r["key"] for r in g.risks()]
+
+
+def test_an_imported_album_of_unknown_size_is_asked_about_again(gate):
+    g, lid, cfg, _ = gate
+    cfg.gate.hold = "none"
+    one = lid._new("rg-1")
+    g.run([upgrade("/dl/1", "rec-1")])
+    one["statistics"]["trackFileCount"] = one["statistics"]["totalTrackCount"]  # imported, no size known
+    g.poll()
+    r = g.get(request_id("rg-1"))
+    assert r["state"] == "imported" and not r.get("size") and g.usage()["day"]["unknown_size"] == 1
+    one["statistics"]["sizeOnDisk"] = 900_000_000  # Lidarr says, later
+    g.poll()
+    assert g.get(request_id("rg-1"))["size"] == 900_000_000 and g.usage()["day"]["unknown_size"] == 0
+
+
 def test_the_size_budget(gate):
     g, lid, cfg, clock = gate
     cfg.gate.hold, cfg.gate.per_day, cfg.gate.per_week = "none", 0, 0

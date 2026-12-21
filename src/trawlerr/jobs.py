@@ -24,8 +24,9 @@ log = logging.getLogger("trawlerr")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
-    id TEXT PRIMARY KEY, created REAL NOT NULL, client TEXT
+    id TEXT PRIMARY KEY, created REAL NOT NULL, client TEXT, owner TEXT
 );
+CREATE TABLE IF NOT EXISTS jobs_meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
     position INTEGER NOT NULL, request TEXT NOT NULL,
@@ -70,7 +71,9 @@ class Jobs:
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(items)")}
             if "ctx" not in cols:  # a database from 0.1
                 self.conn.execute("ALTER TABLE items ADD COLUMN ctx TEXT")
-                self.conn.commit()
+            if "owner" not in {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}:  # before 0.14
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+            self.conn.commit()
         self.acquirer = acquirer
         self.now = now
         self.review_window_s, self.review_window_max_s = review_window_s, review_window_max_s
@@ -80,8 +83,16 @@ class Jobs:
         self.keep_history_days, self.housekeeping, self.last_prune = 180, [], 0.0
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="acquire")
         self._stop = threading.Event()
-        if remembered is not None:
+        if remembered is not None and not self._meta("backfilled_remembered"):
             self._backfill_remembered()
+            self._set_meta("backfilled_remembered", "1")  # once is enough: it's for databases before 0.3.5
+
+    def _meta(self, key):
+        rows = self._query("SELECT value FROM jobs_meta WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else None
+
+    def _set_meta(self, key, value):
+        self._exec("INSERT OR REPLACE INTO jobs_meta VALUES (?, ?)", (key, value))
 
     def _backfill_remembered(self):
         """Tracks fetched before trawlerr remembered request wordings (0.3.5)."""
@@ -137,8 +148,10 @@ class Jobs:
     def _window(self, ctx):
         return ctx.get("review_window") or self.review_window_s
 
-    def submit(self, tracks, client=None, review=False, settings=None):
-        """settings: the request's own review_window, on_timeout and queue_wait, if any."""
+    def submit(self, tracks, client=None, review=False, settings=None, owner=None):
+        """settings: the request's own review_window, on_timeout and queue_wait, if any.
+        owner: the key that made it ("fetch" for the config's fetch key, "key:<id>" for
+        a named one), so a fetch key can be held to answering only its own requests."""
         if not tracks:
             raise ValueError("no tracks given")
         if len(tracks) > MAX_TRACKS_PER_JOB:
@@ -151,7 +164,7 @@ class Jobs:
             per_track.append(self._review_settings(t, base))
         job_id = uuid.uuid4().hex[:12]
         now = self.now()
-        self._exec("INSERT INTO jobs (id, created, client) VALUES (?, ?, ?)", (job_id, now, client))
+        self._exec("INSERT INTO jobs (id, created, client, owner) VALUES (?, ?, ?, ?)", (job_id, now, client, owner))
         ids = []
         for pos, t in enumerate(tracks):
             req = {k: t.get(k) for k in REQUEST_KEYS if t.get(k) is not None}
@@ -457,6 +470,7 @@ class Jobs:
             "id": job_id,
             "created": jobs[0]["created"],
             "client": jobs[0]["client"],
+            "owner": jobs[0]["owner"],
             "done": done == len(tracks),
             "needs_review": waiting,
             "waiting_for_uploader": parked,

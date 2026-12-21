@@ -176,3 +176,7 @@ button.linkish { background: none; border: none; color: var(--accent); cursor: p
 .in.tiny { width: 64px; }
 .t.matrix.edit td:nth-child(2) .in { width: 160px; }
 .in.tiny.long { width: 104px; }
+
+.banner.danger { border-left-color: var(--danger); }
+.banner.danger strong { color: var(--danger); font-weight: 600; }
+p.risk { color: var(--danger); font-size: 12px; margin: 0; }

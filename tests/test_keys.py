@@ -115,3 +115,53 @@ def test_only_an_admin_sends_past_the_caps(web):  # noqa: F811
     assert req(base, "/api/v1/albums/abc123", "POST", {"action": "send_now"}, bot)[0] == 403
     status, _, body = req(base, "/api/v1/albums/abc123", "POST", {"action": "send_now"}, admin)
     assert status == 409 and b"no Lidarr" in body  # allowed; this test app has no Lidarr
+
+
+def test_every_fetch_key_answers_only_its_own_requests(web):  # noqa: F811
+    app, base = web
+    app.cfg.server.fetch_api_key = "f" * 20
+    admin, static = {"X-Api-Key": KEY}, {"X-Api-Key": "f" * 20}
+    _, _, body = req(base, "/api/v1/keys", "POST", {"name": "reckonerr"}, admin)
+    named = {"X-Api-Key": json.loads(body)["secret"]}
+
+    def make(headers):
+        _, _, out = req(base, "/api/v1/requests", "POST", {"tracks": [{"mbid": "m"}]}, headers)
+        job = json.loads(out)["id"]
+        return job, app.jobs.get(job)["tracks"][0]["n"]
+
+    jobs = {who: make(h) for who, h in (("admin", admin), ("static", static), ("named", named))}
+    assert app.jobs.get(jobs["static"][0])["owner"] == "fetch" and app.jobs.get(jobs["admin"][0])["owner"] == "admin"
+
+    def answer(who, headers):
+        job, n = jobs[who]
+        return req(base, f"/api/v1/requests/{job}/tracks/{n}", "POST", {"action": "cancel"}, headers)[0]
+
+    assert answer("admin", static) == 403 and answer("named", static) == 403  # not the static key's
+    assert answer("static", named) == 403 and answer("admin", named) == 403  # not the named key's
+    assert answer("static", static) in (202, 409) and answer("named", named) in (202, 409)
+    assert answer("admin", admin) in (202, 409)  # the admin key answers anything
+    # requests made before owners were recorded: the static key still may
+    app.jobs._exec("UPDATE jobs SET owner = NULL WHERE id = ?", (jobs["admin"][0],))
+    assert answer("admin", static) in (202, 409)
+
+
+def test_local_no_auth_never_makes_keys_or_changes_settings(web):  # noqa: F811
+    app, base = web
+    app.cfg.web.local_no_auth = True  # the test client is 127.0.0.1
+    page = {"X-Trawlerr-Request": "1"}
+    assert req(base, "/api/v1/queue")[0] == 200  # still skips signing in
+    assert req(base, "/api/v1/keys", headers=page)[0] == 403
+    status, _, body = req(base, "/api/v1/keys", "POST", {"name": "sneaky", "scope": "admin"}, page)
+    assert status == 403 and b"sign in" in body
+    assert req(base, "/api/v1/settings", "POST", {"section": "gate", "key": "per_day", "value": 50}, page)[0] == 403
+    assert app.cfg.gate.per_day == 5 and app.keys.list() == []
+    app.auth.set_password("admin", "correct horse")
+    _, headers, _ = req(base, "/api/v1/login", "POST", {"username": "admin", "password": "correct horse"})
+    session = {**page, "Cookie": headers["Set-Cookie"].split(";")[0]}
+    assert req(base, "/api/v1/keys", "POST", {"name": "fine"}, session)[0] == 201  # signed in: yes
+
+
+def test_admin_keys_cant_be_limited_to_users(tmp_path):
+    keys = Keys(str(tmp_path / "k.db"))
+    with pytest.raises(ValueError, match="only fetch keys"):
+        keys.create("helper", scope="admin", users=["me"])

@@ -311,11 +311,18 @@ async function albumBulk(ids, action) {
   render();
 }
 
+function riskBanner(risks, link = true) {
+  if (!risks?.length) return null;
+  return h("div", { class: "banner danger" }, h("div", { class: "two" },
+    h("strong", {}, "The tracker gate is less strict than its defaults:"),
+    risks.map((r) => h("span", {}, r.text)),
+    link ? h("a", { href: "#/settings/gate" }, "Settings → Gate") : null));
+}
 function gb(bytes) {
   return `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1)} GB`;
 }
 function usageLine(u) {
-  const part = (name, x) => `${name}: ${x.albums}${x.albums_cap ? `/${x.albums_cap}` : ""} albums, ${gb(x.bytes)}${x.bytes_cap ? ` of ${gb(x.bytes_cap)}` : ""}`;
+  const part = (name, x) => `${name}: ${x.albums}${x.albums_cap ? `/${x.albums_cap}` : ""} albums, ${gb(x.bytes)}${x.bytes_cap ? ` of ${gb(x.bytes_cap)}` : ""}${x.unknown_size ? ` (${x.unknown_size} of unknown size)` : ""}`;
   return `${part("today", u.day)} · ${part("this week", u.week)}`;
 }
 function albumCell(r) {
@@ -332,7 +339,7 @@ function albumCell(r) {
 }
 
 async function pageAlbums() {
-  const { albums, room, usage, admin } = await api(`/api/v1/albums${albumFilter ? `?state=${albumFilter}` : ""}`);
+  const { albums, room, usage, admin, risks } = await api(`/api/v1/albums${albumFilter ? `?state=${albumFilter}` : ""}`);
   const rows = albums.map((r) => {
     const [label, tone] = ALBUM_STATES[r.state] || [r.state, "off"];
     const buttons = [];
@@ -367,9 +374,10 @@ async function pageAlbums() {
       h("button", { class: "btn primary", onclick: () => albumBulk(picked(box), "approve") }, "Approve selected"),
       h("button", { class: "btn", onclick: () => albumBulk(picked(box), "reject") }, "Reject selected"),
       filter),
+    riskBanner(risks),
     h("div", { class: "banner" },
       h("span", {}, `Album requests download on ${admin ? `${admin}'s` : "the admin's"} private-tracker account, within the tracker's rules and ratio. Approve only what you'd fetch yourself.`),
-      h("span", { class: "push" }, room === null ? "No caps" : `Room: ${room} now`, usage ? ` · ${usageLine(usage)}` : "")),
+      h("span", { class: "push" }, room === null ? "Room: no limit now" : `Room: ${room} now`, usage ? ` · ${usageLine(usage)}` : "")),
     box,
     h("p", { class: "note" }, "Approving sends it to Lidarr right away (within the caps). Live and compilation picks always wait for you; their studio album can be approved instead."),
   ];
@@ -759,7 +767,7 @@ function rulesEditor(row, rf, onChange) {
 }
 
 // One form of changeable settings. `rows` from GET /api/v1/settings; `meta[key]` = {label, help}.
-function settingsForm(rows, meta, users, rf) {
+function settingsForm(rows, meta, users, rf, risks = []) {
   const fields = [];
   const id = `settings-${rows[0]?.section || "x"}`;
   const save = h("button", { class: "btn primary", type: "submit", form: id, disabled: true }, "Save Changes");
@@ -808,6 +816,7 @@ function settingsForm(rows, meta, users, rf) {
     form.append(h("div", { class: row.kind === "rules" ? "setting wide" : "setting" },
       h("div", { class: "what" }, h("label", {}, m.label), m.help ? h("p", { class: "note" }, m.help) : null),
       h("div", { class: "how" }, control, err,
+        risks.filter((r) => r.key === row.key).map((r) => h("p", { class: "risk" }, r.text)),
         h("div", { class: "src" }, badge, row.source !== "file" ? h("span", { class: "dim" }, `File: ${fileText(row)}`) : null, reset))));
   }
   form.addEventListener("submit", async (e) => {
@@ -872,10 +881,11 @@ const GATE_META = {
   loose_after_upgrade: { label: "The loose copy, once the album is in" },
 };
 async function pageGate() {
-  const { rows, problems, s, users } = await editable("gate");
-  const { form, save } = settingsForm(rows, GATE_META, users);
+  const [{ rows, problems, s, users }, { risks }] = await Promise.all([editable("gate"), api("/api/v1/albums?state=held")]);
+  const { form, save } = settingsForm(rows, GATE_META, users, undefined, risks);
   return [
     head("Gate", "Album upgrades on the private-tracker account", save),
+    riskBanner(risks, false),
     h("div", { class: "banner" }, "Album requests download on the admin's private-tracker account. Keep approvals on unless you're sure: trackers forbid account sharing and count ratio."),
     problemBanner(problems),
     form,
@@ -926,6 +936,12 @@ function newKeyDialog(users) {
 }
 
 async function pageSecurity() {
+  if (me?.how === "local") {
+    return [head("Security", "API keys: one per client"),
+      h("div", { class: "soon" }, h("p", {}, "Sign in with your password to manage keys."),
+        h("p", { class: "dim" }, "Signing in is skipped on the local network (local_no_auth), but making keys isn't: any device here could otherwise make a key that works from elsewhere."),
+        h("button", { class: "btn primary", onclick: () => signIn() }, "Sign in"))];
+  }
   const [{ keys, config: cfgKeys }, s] = await Promise.all([api("/api/v1/keys"), settings()]);
   const users = (s.users || []).map((u) => u.name);
   async function revoke(k) {
