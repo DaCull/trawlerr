@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.11, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.12, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -215,6 +215,16 @@ as a matrix; keys are only shown as set or not) and **System → Status** (wheth
 slskd, Navidrome, Lidarr and MusicBrainz answer, the background tasks with
 **Run now**, and the version). Album decisions made in the page are recorded
 under the signed-in name.
+
+**Settings → Gate** and **Settings → Lifecycle** can be changed in the page (as
+in the *arr apps): **Save Changes** stores them in trawlerr's database, over
+`trawlerr.toml`, and they take effect at once. Each one changed there shows the
+file's value and **Reset to file**. If a later edit of the file makes a stored
+change invalid (say, the user named as admin is gone), trawlerr uses the file's
+value, says so on the page and in the log, and keeps running. Connections, keys
+and users stay in the file. API: `GET /api/v1/settings`, and `POST
+/api/v1/settings` with `{"section", "key", "value"}` or `{"section", "key",
+"reset": true}` (admins only).
 
 Sign in with a username and password. Set them on the server (the password is
 stored hashed in trawlerr's database, never in the config):

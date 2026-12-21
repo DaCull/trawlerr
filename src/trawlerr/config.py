@@ -162,7 +162,7 @@ def load(path=None):
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     cfg = Config()
-    from .policy import COMBINE, DEFAULT_COMBINE, DEFAULT_RULES, parse_rules
+    from .policy import DEFAULT_RULES, parse_rules
 
     for i, u in enumerate(raw.pop("users", [])):
         unknown = set(u) - {"name", "navidrome_api_key", "rules"}
@@ -180,6 +180,26 @@ def load(path=None):
             setattr(target, key, value)
     lc = cfg.lifecycle
     lc.rules = parse_rules(lc.rules, "[[lifecycle.rules]]") if lc.rules else list(DEFAULT_RULES)
+    validate(cfg)
+    for (section, key), env in SECRETS_FROM_ENV.items():
+        if os.environ.get(env):
+            setattr(getattr(cfg, section), key, os.environ[env])
+    return cfg
+
+
+def _whole(value, least=0):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
+def validate(cfg: "Config") -> None:
+    """Check the settings that have a fixed form; raises ValueError naming the first
+    one that's wrong (a ValueError for wrong types too: callers turn it into "400:
+    this is what's wrong"). Used for the file and for changes made in the web UI."""
+    from .policy import COMBINE, DEFAULT_COMBINE
+
+    lc = cfg.lifecycle
+    if not isinstance(lc.combine, dict):
+        raise ValueError("lifecycle.combine must be a table of verdict = any / all / never")  # noqa: TRY004
     for verdict, how in lc.combine.items():
         if verdict not in DEFAULT_COMBINE or how not in COMBINE:
             raise ValueError(f"lifecycle.combine: {verdict} = {how!r}? (upgrade/keep/purge = any/all/never)")
@@ -190,17 +210,29 @@ def load(path=None):
     if g.loose_after_upgrade not in ("propose", "remove", "keep"):
         raise ValueError(f"gate.loose_after_upgrade = {g.loose_after_upgrade!r}? (propose / remove / keep)")
     for k in ("per_day", "per_week", "search_timeout_days", "poll_minutes"):
-        if not isinstance(getattr(g, k), int) or getattr(g, k) < 0:
+        if not _whole(getattr(g, k)):
             raise ValueError(f"gate.{k} must be a whole number, 0 or more")
     for k in ("size_per_day_gb", "size_per_week_gb"):
         if not isinstance(getattr(g, k), (int, float)) or isinstance(getattr(g, k), bool) or getattr(g, k) < 0:
             raise ValueError(f"gate.{k} must be a number of gigabytes, 0 or more")
     if not isinstance(cfg.web.session_days, int) or cfg.web.session_days < 1:
         raise ValueError("web.session_days must be a whole number, 1 or more")
-    for (section, key), env in SECRETS_FROM_ENV.items():
-        if os.environ.get(env):
-            setattr(getattr(cfg, section), key, os.environ[env])
-    return cfg
+    if not _whole(lc.signals_every_s, 300):
+        raise ValueError("lifecycle.signals_every_s must be a whole number of seconds, 300 or more")
+    if not _whole(lc.playlist_active_days, 1):
+        raise ValueError("lifecycle.playlist_active_days must be a whole number, 1 or more")
+    for k in ("read_libraries", "judge_libraries"):
+        v = getattr(lc, k)
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise ValueError(f"lifecycle.{k} must be a list of library names")
+    if not lc.judge_libraries:
+        raise ValueError("lifecycle.judge_libraries needs at least one library")
+    if not isinstance(g.hold_flagged, bool):
+        raise ValueError("gate.hold_flagged must be true or false")  # noqa: TRY004
+    if not isinstance(g.admin, str):
+        raise ValueError("gate.admin must be a user name (or empty for the first user)")  # noqa: TRY004
+    if g.admin and cfg.users and g.admin not in {u.name for u in cfg.users}:
+        raise ValueError(f"gate.admin: no user {g.admin!r}")
 
 
 def problems(cfg):

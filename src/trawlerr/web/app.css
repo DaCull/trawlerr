@@ -141,3 +141,20 @@ fieldset.users legend { color: var(--muted); font-size: 13px; padding: 0 4px; }
 select.in { background: var(--bg); border: 1px solid var(--line-strong); border-radius: 6px; padding: 9px 10px; color: var(--text); }
 input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .pair.key { grid-template-columns: 1fr auto; }
+
+/* editable settings */
+form.settings { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; }
+.setting { display: grid; grid-template-columns: minmax(220px, 34%) 1fr; gap: 8px 24px; padding: 14px 16px; border-top: 1px solid var(--line-soft); }
+.setting:first-child { border-top: none; }
+.setting .what label { font-weight: 500; }
+.setting .what .note { margin: 4px 0 0; }
+.setting .how { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.setting .how .in { min-width: 280px; }
+.setting .how .in.num { min-width: 0; width: 120px; }
+.setting .src { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 12px; }
+.setting .err:empty { display: none; }
+.combine { display: flex; flex-direction: column; gap: 6px; }
+.combine label { display: flex; align-items: center; gap: 10px; }
+.combine .verdict { min-width: 70px; text-align: center; }
+button.linkish { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; text-decoration: underline; }
+@media (max-width: 760px) { .setting { grid-template-columns: 1fr; } .setting .how .in { min-width: 0; width: 100%; } }

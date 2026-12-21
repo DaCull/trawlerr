@@ -12,6 +12,7 @@ from .lidarr import Lidarr
 from .lifecycle import Lifecycle
 from .musicbrainz import Cache, MusicBrainz
 from .navidrome import Navidrome
+from .overrides import Overrides
 from .remembered import Remembered
 from .slskd import Slskd
 
@@ -57,6 +58,10 @@ class App:
         self.gate.lifecycle, self.lifecycle.gate = self.lifecycle, self.gate
         self.auth = Auth(cfg.server.database, cfg.web.session_days)
         self.keys = Keys(cfg.server.database)
+        self.overrides = Overrides(cfg.server.database, cfg)
+        self.overrides.apply()  # settings changed in the web UI, over the file's
+        for problem in self.overrides.problems:
+            logging.getLogger(__name__).warning("setting changed in the web UI not used: %s", problem)
         self.acquirer.blocked = self.lifecycle.blocked
 
     def recordings(self, artist, title, limit=10, album=None):

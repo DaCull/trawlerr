@@ -79,7 +79,7 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
 # account, removing files, unblocking, retagging, tasks, settings) needs the admin
 # key or someone signed in.
 FETCH_POSTS = (re.compile(r"/api/v1/requests"), re.compile(r"/api/v1/requests/[0-9a-f]+/tracks/[0-9]+"))
-ADMIN_ONLY_GETS = ("/api/v1/system/settings", "/api/v1/keys")
+ADMIN_ONLY_GETS = ("/api/v1/system/settings", "/api/v1/keys", "/api/v1/settings")
 
 
 def is_admin(how: str) -> bool:
