@@ -16,6 +16,25 @@ Status: v0.15, personal use. Library backend: [musefs](https://github.com/DaCull
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
+## Written mostly by AI: human review wanted
+
+This code is written primarily by AI models (Claude and Qwen). I steer the project,
+decide how it should behave, and run it on my own server, and I'm doing my best to
+make it a quality product. But I'm not a programmer: on a good day I know barely
+enough Python to follow along.
+
+It has automated tests, and AI models have reviewed it, but as far as I know no
+experienced developer has. trawlerr can delete files from its
+loose-tracks library, and it can send album downloads to a private-tracker account.
+Read the defaults before you change them, and decide for yourself whether to trust it
+with yours.
+
+If you do know what you're doing, a review would be very much appreciated, whether
+it's one function or the whole design. The places where a mistake would hurt most are
+sign-in and API keys (`auth.py`, `keys.py`, `web.py`), anything that deletes
+files (`library.py`, `lifecycle.py`) and the tracker gate (`gate.py`). Please open an issue or a pull request; blunt is
+fine. For security problems, see [SECURITY.md](SECURITY.md).
+
 ## How a track is chosen
 
 - The file's duration must be within a few seconds of the MusicBrainz length,
