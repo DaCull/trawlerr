@@ -752,3 +752,42 @@ def test_changes_in_lidarr_are_sent_once(two_albums):
     g, server = two_albums
     g.dispatch()
     assert {n for call, n in server.calls if not call.startswith("GET")} == {0}
+
+
+# -- Qwen's third review (0.16.2) --------------------------------------------------------
+
+
+def test_a_bot_cant_delete_a_file_nobody_could_be_asked_about(web):  # noqa: F811
+    """No Navidrome song known for the file: whether someone likes it can't be told."""
+    app, base = web
+    key = {"X-Api-Key": app.keys.create("bot")[1]}
+    app.jobs._work = lambda item: None
+    body = {"tracks": [{"artist": "Example Band", "title": "Night Drive"}]}
+    job = json.loads(req(base, "/api/v1/requests", "POST", body, key)[2])["id"]
+    app.jobs._exec("UPDATE items SET state = 'fetched', result = ?", ('{"path": "/dl/a.mp3"}',))
+    deleted = []
+    app.acquirer.reject = lambda *a: deleted.append(a)
+    path = f"/api/v1/requests/{job}/tracks/0"
+    assert req(base, path, "POST", {"action": "reject"}, key)[0] == 409 and not deleted
+    assert req(base, path, "POST", {"action": "reject"}, ADMIN)[0] == 202 and deleted
+
+
+def test_a_limited_key_doesnt_read_albums_or_the_fetched_list(web):  # noqa: F811
+    app, base = web
+    key = limited(app)
+    for path in ("albums", "loose?since=0", "ui/badges", "lifecycle/removed"):
+        assert req(base, f"/api/v1/{path}", headers=key)[0] == 403, path
+
+
+def test_following_albums_doesnt_read_every_old_request_each_time(tmp_path):
+    g = gate_with(tmp_path)
+    for i in range(300):
+        g._save({"id": f"a{i}", "releasegroup": f"rg-{i}", "title": "T", "artist": "A", "artist_mbid": "ar", "type": "Album",
+                 "requested_by": ["me"], "tracks": [], "state": "searching" if i < 10 else "imported", "created": i,
+                 "sent": NOW, "size": 1, "options": []})  # fmt: skip
+    read = []
+    real = g._row
+    g._row = lambda r: read.append(1) or real(r)
+    g.dispatch()
+    g.poll()
+    assert len(read) < 700  # one listing and one look at each open one, not 10 x 300

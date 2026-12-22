@@ -87,15 +87,21 @@ class Gate:
     # -- the queue ------------------------------------------------------------------------
     def requests(self, states=None):
         with self.lock:
-            rows = [dict(r) for r in self.conn.execute("SELECT * FROM album_requests ORDER BY created")]
-        for r in rows:
-            r["requested_by"], r["tracks"] = json.loads(r["requested_by"]), json.loads(r["tracks"])
-            r["options"] = json.loads(r["options"]) if r.get("options") is not None else None
-            r["flag"] = r.get("flag") or ""
-        return [r for r in rows if not states or r["state"] in states]
+            only = f" WHERE state IN ({', '.join('?' * len(states))})" if states else ""
+            rows = self.conn.execute(f"SELECT * FROM album_requests{only} ORDER BY created", (*(states or ()),))
+            rows = [dict(r) for r in rows]
+        return [self._row(r) for r in rows]
+
+    def _row(self, r):
+        r["requested_by"], r["tracks"] = json.loads(r["requested_by"]), json.loads(r["tracks"])
+        r["options"] = json.loads(r["options"]) if r.get("options") is not None else None
+        r["flag"] = r.get("flag") or ""
+        return r
 
     def get(self, rid):
-        return next((r for r in self.requests() if r["id"] == rid), None)
+        with self.lock:
+            r = self.conn.execute("SELECT * FROM album_requests WHERE id = ?", (rid,)).fetchone()
+        return self._row(dict(r)) if r else None
 
     def _save(self, r):
         with self.lock, self.conn:
@@ -317,7 +323,11 @@ class Gate:
         """Albums sent (or maybe sent: Lidarr's answer never came) and their sizes (as far as Lidarr has told) in the last day and
         week, against the caps: {"day": {...}, "week": {...}}; sizes in bytes."""
         g, now = self.cfg.gate, self.now()
-        sent = [(r["sent"], r.get("size") or 0) for r in self.requests() if r.get("sent") and r["id"] != but]
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT sent, size FROM album_requests WHERE sent > ? AND id != ?", (now - 7 * DAY, but or "")
+            ).fetchall()
+        sent = [(r["sent"], r["size"] or 0) for r in rows]
         out = {}
         for name, span, count_cap, gb_cap in (
             ("day", DAY, g.per_day, g.size_per_day_gb),

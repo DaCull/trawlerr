@@ -135,6 +135,11 @@ def make_handler(app):
                     if how == "fetch" and body.get("action") == "reject":
                         n = int(m.group(2))
                         song = next((t.get("navidrome_id") for t in (job or {}).get("tracks", []) if t["n"] == n), None)
+                        fetched = any(t["n"] == n and t["state"] == "fetched" for t in (job or {}).get("tracks", []))
+                        if fetched and not song:  # whether someone likes it can't be told
+                            return self._send(
+                                409, {"error": "its Navidrome song isn't known: only an admin can reject it"}
+                            )
                         fans = app.lifecycle.liked_by(song)
                         if fans:  # rejecting deletes the file: not a bot's call once someone likes it
                             return self._send(409, {"error": f"{', '.join(fans)} starred or rated it: it stays"})
