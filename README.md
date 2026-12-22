@@ -16,6 +16,9 @@ Status: v0.16, personal use. Library backend: [musefs](https://github.com/DaCull
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
+**Keep trawlerr on a private network.** It speaks plain HTTP, and its admin key and
+sign-in can delete files and send albums to a tracker account (see SECURITY.md).
+
 ## Written mostly by AI: human review wanted
 
 This code is written primarily by AI models (Claude and Qwen). I steer the project,
@@ -301,7 +304,8 @@ answers with the key) and `POST /api/v1/keys/{id}` (`{"action": "revoke"}`) are 
 admins. The two keys in the config keep working beside named keys. Every request
 records which key made it, and a fetch key (the config's or a named one) can only
 answer requests it made. Rejecting a download deletes its file, so a fetch key gets
-`409` for one that someone has starred or rated 4 or 5. Only fetch keys can be
+`409` for one that someone has starred or rated 4 or 5, or whose Navidrome song isn't
+known (then nobody can tell). Only fetch keys can be
 limited to users.
 
 Making or revoking keys and changing settings need someone signed in, or an admin

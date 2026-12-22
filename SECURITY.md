@@ -31,6 +31,9 @@ releases (0.x): there are no backported fixes.
   and inside slskd's downloads folder.
 - **Keys**: they're left out of errors, logs and the API, and never follow a redirect
   to another server.
+- **Known and accepted**: Navidrome's API takes its key in the address, so Navidrome's
+  own access log may hold it. `/api/v1/health` tells anyone who can reach the port
+  trawlerr's version, and the sign-in page whether a password is set.
 - **Transport**: trawlerr speaks plain HTTP. Keep it on a private network, and put
   a reverse proxy or VPN that provides TLS in front of anything reached from
   elsewhere.

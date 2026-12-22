@@ -330,10 +330,11 @@ class Lifecycle:
                     p["played"][r["song_id"]] = r["played"]
         return songs, signals, playlists
 
-    def judged(self):
+    def judged(self, songs=None):
         """Every track in the judged libraries: [{id, path (loose only), library, title,
         artist, mbid, navidrome_id, added, matched, ambiguous}]."""
-        songs, _, _ = self._snapshot()
+        if songs is None:  # (a caller that has read them already hands them over)
+            songs, _, _ = self._snapshot()
         out = []
         loose, judged = self._judged_libraries()
         if loose and loose in judged:
@@ -412,7 +413,7 @@ class Lifecycle:
         syncs = self.last_syncs()
         if not any(not r.get("error") for r in syncs):
             return {"note": "no signals read from Navidrome yet"}
-        _, signals, playlists = self._snapshot()
+        songs_now, signals, playlists = self._snapshot()
         order = {u.name: i for i, u in enumerate(self.cfg.users)}  # reports list users as configured
         syncs.sort(key=lambda r: (order.get(r["user"], len(order)), r["user"]))
         good = {r["user"]: set(r["libraries"]) for r in syncs if not r.get("error")}
@@ -454,7 +455,8 @@ class Lifecycle:
         blocks, cleared = [], set()  # only the song that caused a block lifts it
         twins = {}  # same-tagged copies, grouped by the songs they could be
         tracks = []  # with every=True: each track, its status and signals
-        for t in self.judged():
+        judged = self.judged(songs_now)
+        for t in judged:
             if t["ambiguous"]:
                 twins.setdefault(tuple(t["candidates"]), []).append(t)
                 tracks.append({**t, "status": "duplicate"})
@@ -519,7 +521,7 @@ class Lifecycle:
         for songs, copies in twins.items():
             report["duplicates"] += self._duplicates(songs, copies, signals, member, failed)
         if self.gate:
-            self._album_view(report)
+            self._album_view(report, judged)
         if every:
             report["tracks"] = tracks
         return report
@@ -533,7 +535,7 @@ class Lifecycle:
             )
         return cur.rowcount > 0
 
-    def _album_view(self, report):
+    def _album_view(self, report, judged):
         """Each upgrade's album request, and loose copies superseded by an album."""
         by_path = {t["path"]: r for r in self.gate.requests() for t in r["tracks"]}
         for t in report["upgrade"]:
@@ -543,7 +545,7 @@ class Lifecycle:
             elif t.get("path") and not t.get("mbid"):
                 t["album"] = {"state": "unknown", "why": "not identified on MusicBrainz"}
         loose, _ = self._judged_libraries()
-        here = {t["path"] for t in self.judged() if t.get("path")}
+        here = {t["path"] for t in judged if t.get("path")}
         with self.lock:
             outside = [dict(r) for r in self.conn.execute("SELECT * FROM nd_songs WHERE library != ?", (loose or "",))]
         report["superseded"] = [t for t in self.gate.superseded(outside) if t["path"] in here]
