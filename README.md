@@ -326,7 +326,7 @@ budget), the Albums and Gate pages say so and trawlerr logs it at startup.
 | `GET /api/v1/lifecycle/blocks?user=` | The block list (per user). |
 | `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging or are removable duplicates; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
-| `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
+| `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. `unsure`: Lidarr's answer to the send never came, so the album counts toward the caps until a later try settles it. |
 | `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). Approving one that's `rejected`, `not_found` or `failed` tries it again. |
 | `GET /api/v1/library/loose/tracks` | Every loose track with its lifecycle `status` (kept, upgrade, purge, undecided, unjudged, duplicate) and each user's `signals` (plays, rating, starred). |
 | `POST /api/v1/library/loose/tracks/{id}` | Body `{"mbid": "<recording ID>"}`: attach that MusicBrainz recording to the loose track (only its recording ID tag is written). |
