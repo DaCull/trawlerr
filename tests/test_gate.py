@@ -33,6 +33,7 @@ class FakeLidarr:
         self.next_id = 100
         self.stuck, self.refreshed, self.add_fails = False, [], 0
         self.queued = {}
+        self.changes = 0
 
     def _new(self, rg, files=0, total=10):
         self.next_id += 1
@@ -50,6 +51,7 @@ class FakeLidarr:
         return {"id": 1} if mbid in self.artists else None
 
     def add_artist(self, mbid, rg):
+        self.changes += 1
         self.artists.add(mbid)
         self.added.append(("artist", mbid, rg))
         self.pending.add(rg)
@@ -58,6 +60,7 @@ class FakeLidarr:
         if self.add_fails:
             self.add_fails -= 1
             raise RuntimeError("nuLMD busy")
+        self.changes += 1
         self.added.append(("album", rg))
         return self._new(rg)
 
@@ -65,6 +68,7 @@ class FakeLidarr:
         self.refreshed.append(artist_id)
 
     def monitor_and_search(self, album_id):
+        self.changes += 1
         self.searched.append(album_id)
 
     def queued_size(self, album_id):

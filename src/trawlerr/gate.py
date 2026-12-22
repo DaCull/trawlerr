@@ -75,7 +75,12 @@ class Gate:
         with self.lock:
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(album_requests)")}
-            for col, kind in (("flag", "TEXT"), ("options", "TEXT"), ("size", "INTEGER")):  # older databases
+            for col, kind in (
+                ("flag", "TEXT"),
+                ("options", "TEXT"),
+                ("size", "INTEGER"),
+                ("unsure", "INTEGER"),
+            ):  # older databases
                 if col not in cols:
                     self.conn.execute(f"ALTER TABLE album_requests ADD COLUMN {col} {kind}")
 
@@ -95,7 +100,8 @@ class Gate:
     def _save(self, r):
         with self.lock, self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO album_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO album_requests VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     r["id"],
                     r["releasegroup"],
@@ -116,6 +122,7 @@ class Gate:
                     r.get("flag") or "",
                     json.dumps(r["options"]) if r.get("options") is not None else None,
                     r.get("size"),
+                    r.get("unsure"),
                 ),
             )
 
@@ -268,7 +275,8 @@ class Gate:
                     refused[rid] = "no Lidarr configured"
                     continue
                 try:
-                    self._send(r)
+                    if not self._taken(r):
+                        self._send(r)
                 except Exception as e:  # noqa: BLE001
                     refused[rid] = f"Lidarr: {e}"
                     continue
@@ -300,16 +308,16 @@ class Gate:
             return other["id"]
         was = {**{k: r[k] for k in ALBUM_KEYS}, "why": "the album this recording is on"}
         r.update({k: chosen[k] for k in ALBUM_KEYS})
-        r.update(flag="", options=[was], state="approved", decided=now, decided_by=by, note=note)
+        r.update(unsure=None, flag="", options=[was], state="approved", decided=now, decided_by=by, note=note)
         self._save(r)
         return r["id"]
 
     # -- caps and Lidarr ----------------------------------------------------------------
-    def usage(self):
-        """Albums sent and their sizes (as far as Lidarr has told) in the last day and
+    def usage(self, but=None):
+        """Albums sent (or maybe sent: Lidarr's answer never came) and their sizes (as far as Lidarr has told) in the last day and
         week, against the caps: {"day": {...}, "week": {...}}; sizes in bytes."""
         g, now = self.cfg.gate, self.now()
-        sent = [(r["sent"], r.get("size") or 0) for r in self.requests() if r.get("sent")]
+        sent = [(r["sent"], r.get("size") or 0) for r in self.requests() if r.get("sent") and r["id"] != but]
         out = {}
         for name, span, count_cap, gb_cap in (
             ("day", DAY, g.per_day, g.size_per_day_gb),
@@ -341,12 +349,13 @@ class Gate:
             out.append({"key": "size_per_day_gb", "text": "There's no size budget."})
         return out
 
-    def room(self):
-        """How many more albums may go to Lidarr now (None: no cap). The size budget
+    def room(self, but=None):
+        """How many more albums may go to Lidarr now (None: no cap), leaving request `but`
+        out of the count. The size budget
         is counted from what Lidarr has grabbed: once a day's or week's total reaches
         it, nothing more goes until older albums leave the window."""
         left = []
-        for u in self.usage().values():
+        for u in self.usage(but).values():
             if u["albums_cap"]:
                 left.append(u["albums_cap"] - u["albums"])
             if u["bytes_cap"] and u["bytes"] >= u["bytes_cap"]:
@@ -358,6 +367,13 @@ class Gate:
         if not self.lidarr:
             return 0
         sent = 0
+        for rid in [r["id"] for r in self.requests(("approved",)) if r.get("unsure")]:
+            with self.deciding:
+                r = self.get(rid)
+                try:  # first of all, whatever room there is: did it get there?
+                    sent += bool(r and r["state"] == "approved" and self._taken(r))
+                except Exception as e:  # noqa: BLE001 - it keeps counting until Lidarr says
+                    log.info("asking Lidarr about album request %s failed: %s", rid, e)
         for rid in [r["id"] for r in self.requests(("approved",))]:
             for _ in range(500):  # someone is deciding: let them first (5 s at most)
                 if not self.clicks:
@@ -367,7 +383,7 @@ class Gate:
                 r = self.get(rid)  # as it is now: the admin may have rejected it meanwhile
                 if not r or r["state"] != "approved":
                     continue
-                room = self.room()
+                room = self.room(but=rid if r.get("unsure") else None)  # that one has its place
                 if room is not None and room <= 0:
                     self._waiting_for_room()
                     break
@@ -376,7 +392,9 @@ class Gate:
                     sent += 1
                 except Exception as e:  # noqa: BLE001
                     log.warning("sending album request %s to Lidarr failed: %s", rid, e)
-                    self._save({**(self.get(rid) or r), "note": f"Lidarr: {e}"})
+                    r = self.get(rid) or r
+                    maybe = " (it may have the album, so it counts toward the caps)" if r.get("unsure") else ""
+                    self._save({**r, "note": f"Lidarr: {e}{maybe}"})
         return sent
 
     def _waiting_for_room(self):
@@ -393,13 +411,39 @@ class Gate:
                 r["note"] = note
                 self._save(r)
 
+    def _taken(self, r):
+        """A send whose answer never came: did Lidarr start on the album after all? Then
+        it's followed like any other."""
+        if not r.get("unsure"):
+            return False
+        album = self.lidarr.album(r["releasegroup"])
+        if not album or not (self.lidarr.complete(album) or self.lidarr.queued_size(album["id"])):
+            return False
+        r.update(state="searching", lidarr_album_id=album["id"], note=None, unsure=None)
+        self._note_size(r, album)
+        self._save(r)
+        return True
+
     def _send(self, r):
+        """Hand an album to Lidarr. It's written down as sent beforehand, so a lost answer
+        (or a stop of trawlerr) halfway can't hide a download from the caps; taken back
+        only when Lidarr surely changed nothing."""
+        before, changes = {k: r.get(k) for k in ("sent", "unsure")}, self.lidarr.changes
+        try:
+            self._hand_over(r)
+        except Exception:
+            if self.lidarr.changes == changes:
+                self._save({**r, **before})
+            raise
+
+    def _hand_over(self, r):
         album = self.lidarr.album(r["releasegroup"])
         if album and self.lidarr.complete(album):
             r.update(state="owned", note="Lidarr already has every track", lidarr_album_id=album["id"])
             self._save(r)
             return
-        r["sent"] = self.now()
+        r.update(sent=self.now(), unsure=1)
+        self._save(r)
         if album:
             self.lidarr.monitor_and_search(album["id"])
             r.update(state="searching", lidarr_album_id=album["id"], note=None)
@@ -410,6 +454,7 @@ class Gate:
         else:
             self.lidarr.add_artist(r["artist_mbid"], r["releasegroup"])
             r.update(state="adding", note="artist added to Lidarr (unmonitored); the album is searched once listed")
+        r["unsure"] = None
         self._save(r)
 
     def poll(self):

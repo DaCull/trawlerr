@@ -3,7 +3,19 @@ unmonitored (no new albums, no search), with only the wanted album monitored; th
 that album is searched for. Lidarr's own settings (indexers, download client, the
 musefs import script) do the rest."""
 
-from .util import http_json, with_query
+import socket
+import urllib.error
+
+from .util import HttpError, http_json, with_query
+
+
+def refused(e):
+    """Did this error surely mean Lidarr did nothing? It said no, or was never reached.
+    A timeout, a dropped connection or a 5xx can come after it did as asked."""
+    if isinstance(e, HttpError):
+        return e.status < 500
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
 class Lidarr:
@@ -11,12 +23,21 @@ class Lidarr:
         self.base = cfg.url.rstrip("/") + "/api/v1"
         self.headers = {"X-Api-Key": cfg.api_key}
         self.cfg = cfg
+        self.changes = 0  # changes Lidarr made, or may have made
 
     def _get(self, path, **params):
         return http_json("GET", with_query(self.base + path, **params), headers=self.headers, retries=2)
 
     def _send(self, method, path, body):
-        return http_json(method, self.base + path, headers=self.headers, body=body, retries=1)
+        """Ask for a change, once: repeated after an unclear answer, a "no, it's there
+        already" would hide that the first try worked. The gate tries again later."""
+        self.changes += 1
+        try:
+            return http_json(method, self.base + path, headers=self.headers, body=body)
+        except Exception as e:
+            if refused(e):
+                self.changes -= 1
+            raise
 
     # -- reading ------------------------------------------------------------------------
     def album(self, releasegroup):

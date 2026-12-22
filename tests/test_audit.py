@@ -21,6 +21,7 @@ from trawlerr.config import Config, User
 from trawlerr.gate import Gate
 from trawlerr.jobs import Conflict, Jobs
 from trawlerr.library import MusefsLibrary
+from trawlerr.lidarr import Lidarr
 from trawlerr.lifecycle import Lifecycle
 from trawlerr.matcher import Candidate
 from trawlerr.navidrome import Navidrome
@@ -633,3 +634,121 @@ def test_a_bot_cant_delete_what_someone_likes(web):  # noqa: F811
     path = f"/api/v1/requests/{job}/tracks/0"
     assert req(base, path, "POST", {"action": "reject"}, key)[0] == 409 and not deleted
     assert req(base, path, "POST", {"action": "reject"}, ADMIN)[0] == 202 and deleted
+
+
+# -- an answer from Lidarr that never came ---------------------------------------------
+
+
+class LidarrServer:
+    """Lidarr as its real client sees it; `fail` maps "METHOD /path" to an error that is
+    raised once the change was carried out (after=True) or instead of it."""
+
+    def __init__(self, monkeypatch):
+        self.albums, self.queue, self.calls, self.fail, self.after = {}, [], [], {}, True
+        monkeypatch.setattr("trawlerr.lidarr.http_json", self)
+
+    def __call__(self, method, url, *, headers=None, body=None, retries=0):
+        path, _, query = url.split("/api/v1", 1)[1].partition("?")
+        call = f"{method} {path}"
+        self.calls.append((call, retries))
+        error = self.fail.get(call)
+        if error and not self.after:
+            raise error
+        out = self.answer(call, query, body)
+        if error:
+            raise error
+        return out
+
+    def answer(self, call, query, body):
+        if call == "GET /album":
+            rg = query.split("=")[1]
+            return [self.albums[rg]] if rg in self.albums else []
+        if call == "GET /artist":
+            return [{"id": 1}]
+        if call == "GET /album/lookup":
+            return [{"foreignAlbumId": query.split("%3A")[1]}]
+        if call == "POST /album":
+            self.albums[body["foreignAlbumId"]] = {"id": len(self.albums) + 1, "statistics": {}}
+            return self.albums[body["foreignAlbumId"]]
+        if call == "GET /queue/details":
+            return self.queue
+        return {}
+
+
+@pytest.fixture
+def two_albums(tmp_path, monkeypatch):
+    """Two approved albums, room for one a day, and Lidarr's real client."""
+    server = LidarrServer(monkeypatch)
+    g = gate_with(tmp_path, Lidarr(config.LidarrCfg(url="http://lidarr", api_key="k")), per_day=1)
+    for i in (1, 2):
+        g._save({"id": f"a{i}", "releasegroup": f"rg-{i}", "title": "T", "artist": "A", "artist_mbid": "ar", "type": "Album",
+                 "requested_by": ["me"], "tracks": [], "state": "approved", "created": i, "options": []})  # fmt: skip
+    return g, server
+
+
+@pytest.mark.parametrize("call", ["POST /album", "PUT /album/monitor", "POST /command"])
+def test_an_album_lidarr_may_have_taken_counts_toward_the_cap(two_albums, call):
+    g, server = two_albums
+    server.fail[call] = TimeoutError("timed out")
+    g.dispatch()
+    assert g.usage()["day"]["albums"] == 1 and "rg-2" not in server.albums
+    server.fail.clear()
+    g.dispatch()  # known now: it goes through on its own place, and the other still waits
+    assert g.get("a1")["state"] == "searching" and g.usage()["day"]["albums"] == 1
+    assert g.get("a2")["state"] == "approved" and "rg-2" not in server.albums
+
+
+def test_a_download_that_started_is_followed_not_searched_again(two_albums):
+    g, server = two_albums
+    server.fail["POST /command"] = TimeoutError("timed out")
+    g.dispatch()
+    server.fail.clear()
+    server.queue, server.calls = [{"albumId": 1, "size": 5}], []
+    g.dispatch()
+    assert g.get("a1")["state"] == "searching" and g.get("a1")["size"] == 5
+    assert ("POST /command", 0) not in server.calls
+
+
+@pytest.mark.parametrize(
+    ("call", "error"),
+    [
+        ("GET /album/lookup", TimeoutError("timed out")),  # only a question: nothing was changed
+        ("POST /album", HttpError(400, "x")),
+        ("POST /album", OSError(ConnectionRefusedError("refused"))),
+    ],
+)
+def test_an_album_lidarr_surely_didnt_take_uses_no_room(two_albums, call, error):
+    import urllib.error
+
+    g, server = two_albums
+    server.after = False
+    server.fail[call] = urllib.error.URLError(error.args[0]) if type(error) is OSError else error
+    g.dispatch()
+    assert g.usage()["day"]["albums"] == 0
+    server.fail.clear()
+    g.dispatch()
+    assert g.usage()["day"]["albums"] == 1
+
+
+def test_rejecting_a_maybe_sent_album_still_counts_it(two_albums):
+    g, server = two_albums
+    server.fail["POST /command"] = TimeoutError("timed out")
+    g.dispatch()
+    g.decide(["a1"], "reject")
+    server.fail.clear()
+    g.dispatch()
+    assert g.usage()["day"]["albums"] == 1 and "rg-2" not in server.albums
+
+
+def test_a_stop_in_the_middle_of_a_send_still_counts_it(two_albums):
+    g, server = two_albums
+    server.fail["POST /command"] = KeyboardInterrupt()  # the process ends here
+    with pytest.raises(KeyboardInterrupt):
+        g.dispatch()
+    assert g.usage()["day"]["albums"] == 1
+
+
+def test_changes_in_lidarr_are_sent_once(two_albums):
+    g, server = two_albums
+    g.dispatch()
+    assert {n for call, n in server.calls if not call.startswith("GET")} == {0}
