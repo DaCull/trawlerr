@@ -96,6 +96,7 @@ class Navidrome:
                     "id": p["id"],
                     "name": p.get("name", ""),
                     "owner": p.get("owner", ""),
+                    "readonly": bool(p.get("readonly")),  # a smart playlist: its rules fill it
                     "songs": [e["id"] for e in entries],
                     # this user's last play of each entry: is the playlist active?
                     "played": {e["id"]: e["played"] for e in entries if e.get("played")},

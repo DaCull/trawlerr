@@ -123,20 +123,29 @@ function shell(current, content) {
   return [top, h("div", { class: "body" }, sidebar(current), h("main", {}, content))];
 }
 
+let drawing = 0;
 async function render() {
   clearTimeout(timer);
   const current = route();
+  const mine = ++drawing; // a slow page mustn't replace the one opened after it
   const make = PAGES[current.page] || pageSoon;
   try {
     badges = await api("/api/v1/ui/badges").catch((e) => { if (e instanceof Unauthorized) throw e; return badges; });
     const content = await make(current);
+    if (mine !== drawing) return;
     $app.replaceChildren(...shell(current, content));
   } catch (e) {
+    if (mine !== drawing) return;
     if (e instanceof Unauthorized) return signIn();
     $app.replaceChildren(...shell(current, h("div", { class: "soon" }, h("p", { class: "err" }, `Couldn't load this page: ${e.message}`))));
   }
   const again = { queue: 5000, status: 30000, review: 30000 }[current.page];
-  if (again && !document.hidden) timer = setTimeout(render, again);
+  if (again && !document.hidden) timer = setTimeout(refresh, again);
+}
+// The timed refresh waits while something is open: redrawing would close it.
+function refresh() {
+  if (document.querySelector("dialog[open], details[open]")) timer = setTimeout(refresh, 5000);
+  else render();
 }
 
 function head(title, lede, ...tools) {
@@ -204,11 +213,12 @@ async function pageHistory() {
   let before = null;
   const keep = (t) => !historyFilter || t.state === historyFilter || (historyFilter === "missed" && ["not_found", "failed", "expired"].includes(t.state));
   async function load() {
-    const { tracks } = await api(`/api/v1/history?limit=100${before ? `&before=${before}` : ""}`);
+    const { tracks } = await api(`/api/v1/history?limit=100${before ? `&before=${encodeURIComponent(before)}` : ""}`);
+    box.querySelector(".empty")?.closest("tr").remove();
     for (const t of tracks.filter(keep)) {
       box.append(h("tr", {}, h("td", {}, h("span", { class: "dim" }, clock(t.updated))), h("td", {}, trackCell(t)), h("td", {}, stateCell(t)), h("td", {}, sourceCell(t)), h("td", {}, whoCell(t))));
     }
-    if (tracks.length) before = tracks[tracks.length - 1].updated;
+    if (tracks.length) before = tracks[tracks.length - 1].cursor;
     more.disabled = tracks.length < 100;
     if (!box.children.length) box.append(h("tr", {}, h("td", { class: "empty", colspan: 5 }, "Nothing here yet.")));
   }
@@ -291,6 +301,7 @@ const ALBUM_STATES = {
   imported: ["Imported", "ok"], owned: ["Already in Lidarr", "ok"], rejected: ["Rejected", "off"], merged: ["Merged", "off"],
   not_found: ["Not found", "bad"], failed: ["Failed", "bad"],
 };
+const APPROVABLE = ["held", "rejected", "not_found", "failed"];
 const OPEN_ALBUMS = "held,approved,adding,searching";
 let albumFilter = OPEN_ALBUMS;
 
@@ -328,7 +339,7 @@ function usageLine(u) {
 function albumCell(r) {
   const flag = r.flag ? h("span", { class: `tag ${r.flag}` }, r.flag.toUpperCase()) : null;
   const kids = [h("div", { class: "line" }, h("span", { class: "main" }, r.title), h("span", { class: "dim" }, r.artist), flag || h("span", { class: "dim" }, `· ${r.type || "Album"}`))];
-  const canSwitch = ["held", "rejected"].includes(r.state);
+  const canSwitch = APPROVABLE.includes(r.state);
   (r.options || []).forEach((o, i) => {
     const studio = (o.why || "").includes("studio");
     kids.push(h("div", { class: "line alt" },
@@ -343,7 +354,7 @@ async function pageAlbums() {
   const rows = albums.map((r) => {
     const [label, tone] = ALBUM_STATES[r.state] || [r.state, "off"];
     const buttons = [];
-    if (["held", "rejected"].includes(r.state)) buttons.push(h("button", { class: "btn small primary", onclick: async () => { await albumAction(r.id, { action: "approve" }, "Approved"); render(); } }, "Approve"));
+    if (APPROVABLE.includes(r.state)) buttons.push(h("button", { class: "btn small primary", onclick: async () => { await albumAction(r.id, { action: "approve" }, "Approved"); render(); } }, ["not_found", "failed"].includes(r.state) ? "Try again" : "Approve"));
     if (r.state === "approved" && (r.note || "").startsWith("waiting for room")) {
       buttons.push(h("button", { class: "btn small primary", title: "Send it to Lidarr now, past the caps (it still counts toward them)", onclick: async () => {
         const yes = await confirmDialog(`Send “${r.title}” now?`, "It goes to Lidarr straight away, past the daily and weekly caps, and still counts toward them. It downloads on the private-tracker account.", "Send now");
@@ -353,7 +364,7 @@ async function pageAlbums() {
     if (["held", "approved"].includes(r.state)) buttons.push(h("button", { class: "btn small", onclick: async () => { await albumAction(r.id, { action: "reject" }, "Rejected"); render(); } }, "Reject"));
     if (r.state === "imported") buttons.push(h("a", { href: "#/library/cleanup" }, "Loose copy: in Cleanup"));
     return h("tr", {},
-      h("td", { class: "pick" }, h("input", { type: "checkbox", value: r.id, "aria-label": `Select ${r.title}`, disabled: !["held", "approved", "rejected"].includes(r.state) })),
+      h("td", { class: "pick" }, h("input", { type: "checkbox", value: r.id, "aria-label": `Select ${r.title}`, disabled: r.state !== "approved" && !APPROVABLE.includes(r.state) })),
       h("td", {}, albumCell(r)),
       h("td", {}, (r.requested_by || []).join(", ")),
       h("td", {}, h("div", { class: "two" }, (r.tracks || []).map((t) => h("span", {}, t.title)))),
@@ -1015,6 +1026,7 @@ function addNew() {
 // -- signing in ------------------------------------------------------------------------------------
 async function signIn() {
   clearTimeout(timer);
+  drawing++; // a page still loading mustn't replace the sign-in form
   const state = await api("/api/v1/me").catch(() => ({ password_set: true }));
   const user = h("input", { class: "in", name: "username", autocomplete: "username", required: true, value: "admin" });
   const pass = h("input", { class: "in", name: "password", type: "password", autocomplete: "current-password", required: true });

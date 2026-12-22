@@ -5,6 +5,7 @@ import time
 import urllib.parse
 import uuid
 
+from .library import inside
 from .util import HttpError, RateLimiter, http_json
 
 DONE_OK = "Completed, Succeeded"
@@ -60,18 +61,20 @@ class Slskd:
         self._call("POST", f"/transfers/downloads/{self._user(username)}", [{"filename": filename, "size": size}])
 
     def transfer(self, username, filename):
-        """The transfer record for this file, or None."""
+        """The transfer record for this file (the latest, if it was asked for before), or None."""
         try:
             data = self._call("GET", f"/transfers/downloads/{self._user(username)}") or {}
         except HttpError as e:
             if e.status == 404:
                 return None
             raise
-        for d in data.get("directories", []):
-            for f in d.get("files", []):
-                if f.get("filename") == filename:
-                    return f
-        return None
+        found = [f for d in data.get("directories", []) for f in d.get("files", []) if f.get("filename") == filename]
+        # one still going, else the one asked for last: an older try says nothing about this one
+        return max(
+            found,
+            key=lambda f: (not str(f.get("state", "")).startswith("Completed"), str(f.get("requestedAt") or "")),
+            default=None,
+        )
 
     def cancel(self, username, transfer_id):
         try:
@@ -80,8 +83,7 @@ class Slskd:
             pass
 
     def _inside(self, path):
-        root = os.path.realpath(self.downloads_dir)
-        return os.path.commonpath([root, os.path.realpath(path)]) == root
+        return inside(path, self.downloads_dir)
 
     def local_path(self, filename, size=None):
         """Where slskd saved a finished download: <downloads>/<remote folder>/<file>.

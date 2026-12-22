@@ -77,6 +77,9 @@ class FakeJobs:
     def song_ids_by_path(self):
         return self.known
 
+    def forget_path(self, path):
+        self.known.pop(path, None)
+
 
 def loose(path, title, artist="Example Band", mbid=""):
     return {"path": path, "title": title, "artist": artist, "mbid": mbid}
@@ -345,7 +348,9 @@ def test_navidrome_reads_every_song_in_pages():
     assert [p["songOffset"] for p in searches] == [0, 2, 4]
     assert all(p["query"] == '""' and p["musicFolderId"] == 2 for p in searches)
     assert nav.libraries() == [{"id": 2, "name": "Loose tracks"}]
-    assert nav.playlists() == [{"id": "p", "name": "Quiet", "owner": "me", "songs": ["s1", "s3"], "played": {}}]
+    assert nav.playlists() == [
+        {"id": "p", "name": "Quiet", "owner": "me", "readonly": False, "songs": ["s1", "s3"], "played": {}}
+    ]
     nav.replace_playlist("p", ["s3", "s1"])
     assert calls[-1] == ("createPlaylist", {"playlistId": "p", "songId": ["s3", "s1"]})
 

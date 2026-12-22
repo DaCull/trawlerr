@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.15, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.16, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -268,8 +268,10 @@ five minutes pause signing in from it for five minutes. Sessions last
 approving tracker downloads and deleting files, so only use it on a network
 nobody else is on. Requests that came through a reverse proxy (with a
 `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header) never
-count as local, since the address trawlerr sees is the proxy's. `[web] enabled =
-false` turns the UI off and leaves the API.
+count as local, since the address trawlerr sees is the proxy's. Neither do
+requests that asked for trawlerr by a public name: use its IP address, a plain
+name, or one ending in `.lan`, `.local`, `.home`, `.home.arpa`, `.internal` or
+`.localdomain`. `[web] enabled = false` turns the UI off and leaves the API.
 
 trawlerr speaks plain HTTP. On a private Docker network that's fine; anything
 reached from elsewhere should go through a reverse proxy or VPN that provides
@@ -292,13 +294,15 @@ Better still, give each client a **named key** of its own (Settings → Security
 the web UI, or `trawlerr keys --add NAME [--scope fetch|admin] [--user NAME ...]`).
 A named key's requests are recorded under its name, whatever the request says; a
 fetch-scope one can only answer requests it made; one limited to some users must
-name one of them on every request, check and block lookup; and each can be revoked
-on its own (`trawlerr keys --revoke ID`). Keys are stored hashed and shown once,
+name one of them on every request, check and block lookup, and sees only its own
+requests (no queue, history, signals or reports); and each can be revoked on its own (`trawlerr keys --revoke ID`). Keys are stored hashed and shown once,
 when made. `GET /api/v1/keys`, `POST /api/v1/keys` (`{"name", "scope"?, "users"?}`,
 answers with the key) and `POST /api/v1/keys/{id}` (`{"action": "revoke"}`) are for
 admins. The two keys in the config keep working beside named keys. Every request
 records which key made it, and a fetch key (the config's or a named one) can only
-answer requests it made. Only fetch keys can be limited to users.
+answer requests it made. Rejecting a download deletes its file, so a fetch key gets
+`409` for one that someone has starred or rated 4 or 5. Only fetch keys can be
+limited to users.
 
 Making or revoking keys and changing settings need someone signed in, or an admin
 key: never `local_no_auth`, or any device on the network could make a key that
@@ -323,13 +327,13 @@ budget), the Albums and Gate pages say so and trawlerr logs it at startup.
 | `POST /api/v1/lifecycle/cleanup` | Body `{"remove": ["<id>", ...]}`: removes those loose tracks, if they're still proposed for purging or are removable duplicates; returns `removed` and `refused`. |
 | `GET /api/v1/lifecycle/removed` | What was removed, when, and why. |
 | `GET /api/v1/albums?state=` | Album requests (`held`, `approved`, `adding`, `searching`, `imported`, `owned`, `rejected`, `not_found`, `failed`), the `room` left under the caps, and the `admin`. |
-| `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). |
+| `POST /api/v1/albums/{id}` | Body `{"action": "approve" \| "reject", "option"?: 1, "note"?}`; `option` approves that alternative instead (merged into another request for the same album, if there is one). Approving one that's `rejected`, `not_found` or `failed` tries it again. |
 | `GET /api/v1/library/loose/tracks` | Every loose track with its lifecycle `status` (kept, upgrade, purge, undecided, unjudged, duplicate) and each user's `signals` (plays, rating, starred). |
 | `POST /api/v1/library/loose/tracks/{id}` | Body `{"mbid": "<recording ID>"}`: attach that MusicBrainz recording to the loose track (only its recording ID tag is written). |
 | `POST /api/v1/lifecycle/blocks` | Body `{"action": "unblock", "user", "artist", "title"}`: lift one block (a song still rated into a block is blocked again at the next judging). |
 | `GET /api/v1/system/settings` | The settings in effect (keys only as true/false), the lifecycle policy and the admin. |
 | `GET /api/v1/queue` | Tracks not yet finished, oldest first, each with `job`, `client`, `user` and `updated`. |
-| `GET /api/v1/history?before=&limit=` | Finished tracks, newest first (`before` is an `updated` time, for paging). |
+| `GET /api/v1/history?before=&limit=` | Finished tracks, newest first (`before` is the last track's `cursor`, for paging; an `updated` time works too). |
 | `GET /api/v1/system/status` | `health` (each service: `name`, `state` ok/warn/error/off, `detail`), `tasks` (`name`, `every_s`, `last`, `next`, `enabled`, `running`) and `about`. |
 | `POST /api/v1/system/tasks/{signals\|gate\|sweep}` | Run a background task now: `202`, or `409` if it's unknown or already running. |
 | `GET /api/v1/ui/badges` | Counts for the sidebar: `queue`, `review`, `albums` (held). |

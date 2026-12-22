@@ -1,6 +1,7 @@
 """Command line: `trawlerr serve`, `trawlerr get`, `trawlerr cleanup`, `trawlerr check-config`."""
 
 import argparse
+import builtins
 import json
 import logging
 import signal
@@ -9,6 +10,19 @@ import threading
 import time
 
 from . import __version__, config
+
+# control characters (but tab and new line): file and user names come from strangers on
+# Soulseek, and escape codes in one could rewrite what the terminal shows
+CONTROL = {c: None for c in (*range(32), *range(127, 160)) if c not in (9, 10)}
+
+
+def print(*args, **kw):
+    builtins.print(*(a.translate(CONTROL) if isinstance(a, str) else a for a in args), **kw)
+
+
+class CleanFormatter(logging.Formatter):
+    def format(self, record):
+        return super().format(record).translate(CONTROL)
 
 
 def parse_track(text):
@@ -431,8 +445,13 @@ def main(argv=None):
     p.add_argument("--revoke", metavar="ID", help="revoke the key with this ID")
     sub.add_parser("check-config", help="report missing settings")
     args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    cfg = config.load(args.config)
+    handler = logging.StreamHandler()
+    handler.setFormatter(CleanFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    try:
+        cfg = config.load(args.config)
+    except ValueError as e:  # a setting that's wrong, or a file that isn't TOML
+        sys.exit(f"trawlerr: {e}")
     commands = {
         "serve": cmd_serve,
         "get": cmd_get,

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 
 from . import matcher
 from .musicbrainz import Recording
-from .util import HttpError, bare_title, norm, revive
+from .util import HttpError, StoredStateError, bare_title, norm, revive
 
 log = logging.getLogger("trawlerr")
 
@@ -437,7 +437,11 @@ class Acquirer:
         """Check on a download set aside in an uploader's queue: ("wait", progress),
         ("done", None) when the file has arrived, or ("failed", reason)."""
         cand = revive(matcher.Candidate, parked.get("cand"))
+        if not isinstance(parked.get("until"), (int, float)):
+            raise StoredStateError("no end to the wait was saved")
         t = self.slskd.transfer(cand.username, cand.filename)
+        if t is None and self.slskd.local_path(cand.filename, cand.size or None):
+            return "done", None  # it arrived, and slskd has cleared the record since
         if t is None:  # slskd forgot it (restarted, or cleared): queue it again
             try:
                 self.slskd.enqueue(cand.username, cand.filename, cand.size)
@@ -449,7 +453,7 @@ class Acquirer:
             return ("done", None) if "Succeeded" in state else ("failed", state.lower())
         if self.now() > parked["until"]:
             self.slskd.cancel(cand.username, t.get("id"))
-            return "failed", f"still {state.lower()} after {human_span(parked['window'])}"
+            return "failed", f"still {state.lower()} after {human_span(parked.get('window') or 0)}"
         place = t.get("placeInQueue")
         if any(state.startswith(q) for q in QUEUED_STATES):
             return "wait", f"queued by {cand.username}" + (f", place {place} in their queue" if place else "")
@@ -457,10 +461,7 @@ class Acquirer:
         return "wait", f"downloading from {cand.username}" + (f", {pct:.0f}%" if pct else "")
 
     def cancel_parked(self, parked):
-        cand = revive(matcher.Candidate, parked.get("cand"))
-        t = self.slskd.transfer(cand.username, cand.filename)
-        if t:
-            self.slskd.cancel(cand.username, t.get("id"))
+        self._stop_download(revive(matcher.Candidate, parked.get("cand")))
 
     def parked_failed(self, parked, why):
         rec = revive(Recording, parked.get("rec"))
@@ -562,12 +563,20 @@ class Acquirer:
                 log.info("enqueue refused by %s: %s", cand.username, e)
                 return None, f"slskd refused to queue it ({e.status}: {e.body[:120]})"
         started = self.clock()
-        last_bytes, last_move = -1, started
+        last_bytes, last_move, seen = -1, started, False
         while self.clock() < deadline:
             self.sleep(3)
-            t = self.slskd.transfer(cand.username, cand.filename)
-            if t is None:
+            try:
+                t = self.slskd.transfer(cand.username, cand.filename)
+            except (HttpError, OSError) as e:  # slskd restarting, or busy: the download goes on
+                log.info("asking slskd about a download failed, trying again: %s", e)
                 continue
+            if t is None:
+                path = self.slskd.local_path(cand.filename, cand.size or None) if seen else None
+                if path:  # it arrived, and slskd has cleared the record already
+                    return path, None
+                continue
+            seen = True
             state = t.get("state", "")
             if state.startswith("Completed"):
                 if "Succeeded" in state:
@@ -588,10 +597,16 @@ class Acquirer:
             elif now - last_move > self.cfg.start_timeout_s:  # stalled mid-transfer
                 self.slskd.cancel(cand.username, t.get("id"))
                 return None, "stalled mid-transfer"
-        t = self.slskd.transfer(cand.username, cand.filename)
-        if t:
-            self.slskd.cancel(cand.username, t.get("id"))
+        self._stop_download(cand)
         return None, "out of time"
+
+    def _stop_download(self, cand):
+        try:
+            t = self.slskd.transfer(cand.username, cand.filename)
+            if t:
+                self.slskd.cancel(cand.username, t.get("id"))
+        except (HttpError, OSError) as e:
+            log.info("stopping a download from %s failed: %s", cand.username, e)
 
     def _discard(self, path):
         try:

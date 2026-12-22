@@ -1,14 +1,16 @@
 FROM python:3.13-slim
 
 # musefs (static build from the DaCull/musefs fork release), for the musefs library backend.
+# The checksum is written here, not fetched beside the file: a replaced release won't build.
 ARG MUSEFS_VERSION=1.3.1-dacull.1
+ARG MUSEFS_SHA256=3c97d3e52a62e2774d3a8a8ef56880c4e2515e219288650d16cb9d3719916ed9
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git \
  && cd /tmp \
  && base="https://github.com/DaCull/musefs/releases/download/fork/v${MUSEFS_VERSION}" \
  && file="musefs-${MUSEFS_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
- && curl -fsSLO "$base/$file" && curl -fsSLO "$base/$file.sha256" \
- && sha256sum -c "$file.sha256" \
+ && curl -fsSLO "$base/$file" \
+ && echo "$MUSEFS_SHA256  $file" | sha256sum -c - \
  && mkdir m && tar -xzf "$file" -C m \
  && install -m 0755 "$(find m -type f -name musefs | head -1)" /usr/local/bin/musefs \
  && rm -rf /tmp/* \

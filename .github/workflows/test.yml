@@ -13,6 +13,7 @@ jobs:
         python: ["3.11", "3.13"]
     env:
       MUSEFS_VERSION: 1.3.1-dacull.1
+      MUSEFS_SHA256: 3c97d3e52a62e2774d3a8a8ef56880c4e2515e219288650d16cb9d3719916ed9
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,8 +24,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
           base="https://github.com/DaCull/musefs/releases/download/fork/v${MUSEFS_VERSION}"
           file="musefs-${MUSEFS_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          cd "$RUNNER_TEMP" && curl -fsSLO "$base/$file" && curl -fsSLO "$base/$file.sha256"
-          sha256sum -c "$file.sha256" && mkdir m && tar -xzf "$file" -C m
+          cd "$RUNNER_TEMP" && curl -fsSLO "$base/$file"
+          echo "$MUSEFS_SHA256  $file" | sha256sum -c - && mkdir m && tar -xzf "$file" -C m
           install -m 0755 "$(find m -type f -name musefs | head -1)" "$RUNNER_TEMP/musefs"
           echo "MUSEFS_BIN=$RUNNER_TEMP/musefs" >> "$GITHUB_ENV"
       - run: pip install -e ".[musefs,dev]"
