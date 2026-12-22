@@ -20,8 +20,9 @@ Navidrome.
 
 This code is written primarily by AI models (Claude and Qwen). I steer the project,
 decide how it should behave, and run it on my own server, and I'm doing my best to
-make it a quality product. But I'm not a programmer: on a good day I know barely
-enough Python to follow along.
+make it a quality product. But I'm an idiot who barely knows enough Python to follow
+along on a good day. I've read most of the code, and even understood a lot of it, but
+I'm far from having the skills to write it.
 
 It has automated tests, and AI models have reviewed it, but as far as I know no
 experienced developer has. trawlerr can delete files from its
