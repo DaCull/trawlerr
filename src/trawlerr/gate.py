@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 
-from .util import connect, norm
+from .util import bare_title, connect, norm
 
 log = logging.getLogger("trawlerr")
 
@@ -43,12 +43,19 @@ CREATE TABLE IF NOT EXISTS album_requests (
 ALBUM_KEYS = ("releasegroup", "title", "artist", "artist_mbid", "type")
 DAY = 86400
 OPEN = ("held", "approved", "adding", "searching")
+APPROVABLE = ("held", "rejected", "not_found", "failed")  # the last two: try again
 ADD_WAIT_S = DAY  # an added artist's album should show up in Lidarr within this
 ADD_NUDGE_S = 600  # not listed after this: add just the album (the artist's refresh may have failed)
 
 
 def request_id(releasegroup):
     return hashlib.sha1(releasegroup.encode()).hexdigest()[:8]
+
+
+def same_album(found, wanted):
+    """The same album by name, whatever the edition: "Album (Deluxe Edition)" is "Album"."""
+    a, b = bare_title(found or ""), bare_title(wanted or "")
+    return bool(a and b) and (a == b or a.startswith(b + " ") or b.startswith(a + " "))
 
 
 class Gate:
@@ -60,6 +67,11 @@ class Gate:
         self.conn = connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
+        # held while a request is read, acted on and written back: the timer, a judging
+        # round and the admin's click can come at the same moment, and none may undo
+        # another's decision or go past a cap
+        self.deciding = threading.RLock()
+        self.clicks = 0  # decisions waiting for that lock: they go before the next send
         with self.lock:
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(album_requests)")}
@@ -129,88 +141,112 @@ class Gate:
     def consider(self, upgrades):
         """Album requests for the loose tracks the policy says to upgrade. Returns the
         tracks that can't be placed on an album (not identified on MusicBrainz)."""
-        unplaced = []
-        requests = self.requests()
-        known = {r["releasegroup"]: r for r in requests}
-        # A track already in a request stays with it: after "approve <id>/1" the request
-        # holds another album than the track's own pick, and asking for the pick again
-        # would overwrite it (the ID comes from the pick), undoing the approval.
-        by_path = {}
-        for r in sorted(requests, key=lambda r: r["state"] != "held"):  # decided ones win
-            if r["state"] != "merged":
-                by_path.update({x["path"]: r for x in r["tracks"]})
+        unplaced, settled = [], {}
+        for r in self.requests():
+            if r["state"] != "merged" and r.get("options") is not None:
+                settled.update({x["path"]: set(r["requested_by"]) for x in r["tracks"]})
         for t in upgrades:
             if not t.get("path"):
                 continue  # only loose tracks are upgraded
             users = sorted(u for u, v in t["verdicts"].items() if v["verdict"] == "upgrade")
-            r = by_path.get(t["path"])
-            if r and r.get("options") is not None:  # older requests go on below, to get their options
-                if set(users) - set(r["requested_by"]):
-                    r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
-                    if r["state"] == "held" and not self._held(r["requested_by"], r["flag"]):
-                        r.update(state="approved", decided=self.now(), decided_by="(policy)")
-                    self._save(r)
-                continue
+            if t["path"] in settled and set(users) <= settled[t["path"]]:
+                continue  # in a request already, and nobody new wants it: the usual case
             album = None
-            if t.get("mbid"):
+            # asking MusicBrainz takes a while, so it's done before taking the lock
+            if t["path"] not in settled and t.get("mbid"):
                 try:
                     album = self.mb.album_for(t["mbid"])
                 except Exception as e:  # noqa: BLE001 - MusicBrainz busy: try again next round
                     log.info("finding the album for %s failed: %s", t["title"], e)
                     continue
-            if not album:
-                unplaced.append({**t, "why": "not identified on MusicBrainz, so its album isn't known"})
-                continue
-            track = {k: t.get(k) for k in ("path", "mbid", "title", "artist", "navidrome_id")}
-            r = known.get(album["releasegroup"])
-            if r:
-                changed = False
-                if r.get("options") is None:  # made before alternatives were offered
-                    r["flag"], r["options"] = album.get("flag", ""), self._options(album)
-                    changed = True
-                if track["path"] not in {x["path"] for x in r["tracks"]}:
-                    r["tracks"].append(track)
-                    changed = True
-                if set(users) - set(r["requested_by"]):
-                    r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
-                    if r["state"] == "held" and not self._held(r["requested_by"], r["flag"]):
-                        r.update(state="approved", decided=self.now(), decided_by="(policy)")
-                    changed = True
-                if changed:
-                    self._save(r)
-                continue
-            r = {
-                "id": request_id(album["releasegroup"]),
-                "releasegroup": album["releasegroup"],
-                "title": album["title"],
-                "artist": album["artist"],
-                "artist_mbid": album["artist_mbid"],
-                "type": album["type"],
-                "requested_by": users,
-                "tracks": [track],
-                "state": "held",
-                "created": self.now(),
-                "flag": album.get("flag", ""),
-                "options": self._options(album),
-            }
-            if not self._held(users, r["flag"]):
-                r.update(state="approved", decided=self.now(), decided_by="(policy)")
-            self._save(r)
-            known[r["releasegroup"]] = r
-            log.info("album request %s: %s - %s (%s)", r["id"], r["artist"], r["title"], r["state"])
+            with self.deciding:
+                if not self._place(t, users, album):
+                    unplaced.append({**t, "why": "not identified on MusicBrainz, so its album isn't known"})
         return unplaced
+
+    def _request_for(self, path):
+        """The request a loose track is in already, if any (a decided one first)."""
+        # A track already in a request stays with it: after "approve <id>/1" the request
+        # holds another album than the track's own pick, and asking for the pick again
+        # would overwrite it (the ID comes from the pick), undoing the approval.
+        found = None
+        for r in sorted(self.requests(), key=lambda r: r["state"] != "held"):  # decided ones win
+            if r["state"] != "merged" and path in {x["path"] for x in r["tracks"]}:
+                found = r
+        return found
+
+    def _place(self, t, users, album):
+        """Put a track on its album's request, as the requests stand right now. False if
+        its album isn't known."""
+        r = self._request_for(t["path"])
+        if r and r.get("options") is not None:  # older requests go on below, to get their options
+            if self._also_wanted_by(r, users):
+                self._save(r)
+            return True
+        if not album:
+            return False
+        track = {k: t.get(k) for k in ("path", "mbid", "title", "artist", "navidrome_id")}
+        r = next((x for x in self.requests() if x["releasegroup"] == album["releasegroup"]), None)
+        if r:
+            changed = False
+            if r.get("options") is None:  # made before alternatives were offered
+                r["flag"], r["options"] = album.get("flag", ""), self._options(album)
+                changed = True
+            if track["path"] not in {x["path"] for x in r["tracks"]}:
+                r["tracks"].append(track)
+                changed = True
+            if self._also_wanted_by(r, users) or changed:
+                self._save(r)
+            return True
+        r = {
+            "id": request_id(album["releasegroup"]),
+            **{k: album[k] for k in ALBUM_KEYS},
+            "requested_by": users,
+            "tracks": [track],
+            "state": "held",
+            "created": self.now(),
+            "flag": album.get("flag", ""),
+            "options": self._options(album),
+        }
+        if self.get(r["id"]):  # that request took an alternative: its ID is taken
+            r["id"] = request_id(album["releasegroup"] + t["path"])
+        if not self._held(users, r["flag"]):
+            r.update(state="approved", decided=self.now(), decided_by="(policy)")
+        self._save(r)
+        log.info("album request %s: %s - %s (%s)", r["id"], r["artist"], r["title"], r["state"])
+        return True
+
+    def _also_wanted_by(self, r, users):
+        """More users want this album (that may release it from the hold). True if so."""
+        if not set(users) - set(r["requested_by"]):
+            return False
+        r["requested_by"] = sorted(set(r["requested_by"]) | set(users))
+        if r["state"] == "held" and not self._held(r["requested_by"], r["flag"]):
+            r.update(state="approved", decided=self.now(), decided_by="(policy)")
+        return True
 
     def decide(self, ids, action, by="admin", note=None):
         """approve or reject requests; "<id>/<n>" approves alternative n instead;
         send_now sends an approved request to Lidarr past the caps (an admin's call:
         the caller checks who may). Returns {"done": [...], "refused": {id: why}}."""
+        with self.lock:
+            self.clicks += 1
+        with self.deciding:
+            with self.lock:
+                self.clicks -= 1
+            out = self._decide(ids, action, by, note)
+        if out["done"] and action == "approve":
+            self.dispatch()
+        return out
+
+    def _decide(self, ids, action, by, note):
         done, refused = [], {}
         for ref in ids:
             rid, _, option = str(ref).partition("/")
             r = self.get(rid)
             if r and option:
-                if action != "approve" or r["state"] not in ("held", "rejected"):
-                    refused[ref] = f"only a held or rejected request can switch album (it's {r['state']})"
+                if action != "approve" or r["state"] not in APPROVABLE:
+                    refused[ref] = f"this request can't switch album any more (it's {r['state']})"
                     continue
                 try:
                     chosen = (r.get("options") or [])[int(option) - 1]
@@ -222,7 +258,7 @@ class Gate:
                 continue
             if not r:
                 refused[rid] = "no such album request"
-            elif action == "approve" and r["state"] in ("held", "rejected"):
+            elif action == "approve" and r["state"] in APPROVABLE:
                 r.update(state="approved", decided=self.now(), decided_by=by, note=note)
                 self._save(r)
                 done.append(rid)
@@ -246,8 +282,6 @@ class Gate:
                 done.append(rid)
             else:
                 refused[rid] = f"it's {r['state']}"
-        if done and action == "approve":
-            self.dispatch()
         return {"done": done, "refused": refused}
 
     def _switch(self, r, chosen, by, note):
@@ -258,7 +292,7 @@ class Gate:
         if other and other["id"] != r["id"]:
             other["tracks"] += [t for t in r["tracks"] if t["path"] not in {x["path"] for x in other["tracks"]}]
             other["requested_by"] = sorted(set(other["requested_by"]) | set(r["requested_by"]))
-            if other["state"] in ("held", "rejected"):
+            if other["state"] in (*APPROVABLE, "merged"):
                 other.update(state="approved", decided=now, decided_by=by, note=note)
             self._save(other)
             r.update(state="merged", decided=now, decided_by=by, note=f"its alternative is request {other['id']}")
@@ -324,18 +358,25 @@ class Gate:
         if not self.lidarr:
             return 0
         sent = 0
-        for r in self.requests(("approved",)):
-            room = self.room()
-            if room is not None and room <= 0:
-                self._waiting_for_room()
-                break
-            try:
-                self._send(r)
-                sent += 1
-            except Exception as e:  # noqa: BLE001
-                log.warning("sending album request %s to Lidarr failed: %s", r["id"], e)
-                r.update(note=f"Lidarr: {e}")
-                self._save(r)
+        for rid in [r["id"] for r in self.requests(("approved",))]:
+            for _ in range(500):  # someone is deciding: let them first (5 s at most)
+                if not self.clicks:
+                    break
+                time.sleep(0.01)
+            with self.deciding:
+                r = self.get(rid)  # as it is now: the admin may have rejected it meanwhile
+                if not r or r["state"] != "approved":
+                    continue
+                room = self.room()
+                if room is not None and room <= 0:
+                    self._waiting_for_room()
+                    break
+                try:
+                    self._send(r)
+                    sent += 1
+                except Exception as e:  # noqa: BLE001
+                    log.warning("sending album request %s to Lidarr failed: %s", rid, e)
+                    self._save({**(self.get(rid) or r), "note": f"Lidarr: {e}"})
         return sent
 
     def _waiting_for_room(self):
@@ -376,12 +417,19 @@ class Gate:
         note imports, give up on ones nothing was found for."""
         if not self.lidarr:
             return
-        now, timeout = self.now(), self.cfg.gate.search_timeout_days * DAY
+        timeout = self.cfg.gate.search_timeout_days * DAY
+        for rid in [r["id"] for r in self.requests(("imported", "adding", "searching"))]:
+            with self.deciding:
+                r = self.get(rid)
+                if r and r["state"] in ("imported", "adding", "searching"):
+                    self._follow(r, self.now(), timeout)
+
+    def _follow(self, r, now, timeout):
         # imported lately with no size known yet (Lidarr didn't say): keep asking, so the
         # size budget counts it
-        for r in self.requests(("imported",)):
+        if r["state"] == "imported":
             if r.get("size") or not r.get("sent") or now - r["sent"] > 7 * DAY:
-                continue
+                return
             try:
                 album = self.lidarr.album(r["releasegroup"])
                 if album:
@@ -390,7 +438,7 @@ class Gate:
                         self._save(r)
             except Exception as e:  # noqa: BLE001 - next round
                 log.info("reading the size of album request %s failed: %s", r["id"], e)
-        for r in self.requests(("adding", "searching")):
+        else:
             try:
                 album = self.lidarr.album(r["releasegroup"])
                 if album and r["state"] == "searching":
@@ -474,13 +522,16 @@ class Gate:
         if self.cfg.gate.loose_after_upgrade == "keep":
             return []
         by_mbid = {s["mbid"].lower(): s for s in songs_outside_loose if s.get("mbid")}
-        by_name = {(norm(s["title"]), norm(s["artist"])): s for s in songs_outside_loose}
+        by_name = {}  # copies on other albums too: the name alone could be a live version
+        for s in songs_outside_loose:
+            by_name.setdefault((norm(s["title"]), norm(s["artist"])), []).append(s)
         out = []
         for r in self.requests(("imported", "owned")):
             for t in r["tracks"]:
-                new = (t.get("mbid") and by_mbid.get(t["mbid"].lower())) or by_name.get(
-                    (norm(t["title"]), norm(t["artist"]))
-                )
+                new = t.get("mbid") and by_mbid.get(t["mbid"].lower())
+                if not new:
+                    same = by_name.get((norm(t["title"]), norm(t["artist"])), [])
+                    new = next((s for s in same if same_album(s.get("album"), r["title"])), None)
                 if new and new["song_id"] != t.get("navidrome_id"):
                     out.append(
                         {

@@ -47,6 +47,22 @@ def is_local(address: str) -> bool:
     return ip.is_private or ip.is_loopback
 
 
+LAN_NAMES = (".lan", ".local", ".home", ".internal", ".localdomain", ".home.arpa")
+
+
+def local_host(host: str | None) -> bool:
+    """Was this machine asked for by an address or a name only a local network has?
+    A website can point its own name at a local address (DNS rebinding), and a
+    browser then treats trawlerr as part of that site: the name gives it away."""
+    name = (host or "").strip().lower()
+    name = name[1:].split("]")[0] if name.startswith("[") else name.rsplit(":", 1)[0] if ":" in name else name
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return bool(name) and ("." not in name or name.endswith(LAN_NAMES))
+
+
 def _same(given: str, key: str) -> bool:
     return bool(given and key) and hmac.compare_digest(given.encode(), key.encode())
 
@@ -69,7 +85,8 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
     user = app.auth.check(session_token(handler))
     if user:
         return user, "session"
-    if app.cfg.web.local_no_auth and is_local(handler.client_address[0]) and not forwarded(handler):
+    here = is_local(handler.client_address[0]) and not forwarded(handler) and local_host(handler.headers.get("Host"))
+    if app.cfg.web.local_no_auth and here:
         return app.auth.username(), "local"
     return None, ""
 
@@ -95,6 +112,12 @@ def may_manage(how: str) -> bool:
     in, or an admin key: never local_no_auth, or any device on the network could mint
     a key that works from elsewhere."""
     return how in ("key", "session")
+
+
+# What a key limited to some users may read: nothing that shows other users' requests,
+# plays or ratings. (The route checks that a request is its own, and that it names one
+# of its users.)
+LIMITED_GETS = re.compile(r"/api/v1/(requests/[0-9a-f]+|library/check|recordings|lifecycle/blocks)")
 
 
 def fetch_may(method: str, path: str) -> bool:
@@ -151,10 +174,7 @@ def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, 
         )
         return
     if path == "/api/v1/login" and method == "POST":
-        try:
-            body = handler._body(10_000)
-        except json.JSONDecodeError:
-            body = {}
+        body = handler._body(10_000)
         if not app.auth.has_password():
             handler._send(409, {"error": "no password set yet: run trawlerr set-password"})
             return

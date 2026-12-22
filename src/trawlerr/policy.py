@@ -160,6 +160,8 @@ def parse_rules(raw, where):
         if not isinstance(r, dict) or set(r) - {"when", "then", "name"} or "then" not in r:
             raise ValueError(f"{where} rule {i}: needs `then`, optionally `when` and `name`")
         when = r.get("when") or {}
+        if not isinstance(when, dict) or not isinstance(r.get("name", ""), str):
+            raise ValueError(f"{where} rule {i}: `when` is a table of conditions, `name` a text")  # noqa: TRY004
         for k, val in when.items():
             if k not in CONDITIONS:
                 raise ValueError(f"{where} rule {i}: unknown condition {k!r} (known: {', '.join(CONDITIONS)})")

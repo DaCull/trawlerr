@@ -31,7 +31,7 @@ log = logging.getLogger("trawlerr")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nd_songs (
     song_id TEXT PRIMARY KEY, library TEXT NOT NULL, title TEXT, artist TEXT, mbid TEXT,
-    created REAL, synced REAL NOT NULL
+    created REAL, synced REAL NOT NULL, album TEXT
 );
 CREATE TABLE IF NOT EXISTS nd_user_songs (
     user TEXT NOT NULL, song_id TEXT NOT NULL, play_count INTEGER NOT NULL DEFAULT 0,
@@ -103,12 +103,15 @@ class Lifecycle:
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self._stop = threading.Event()
+        self._sync_lock = threading.Lock()  # one reading at a time (the timer, and "read now")
         with self.lock:
             self.conn.executescript(SCHEMA)
             if "aliases" not in {r[1] for r in self.conn.execute("PRAGMA table_info(blocks)")}:  # 0.4.x
                 self.conn.execute("ALTER TABLE blocks ADD COLUMN aliases TEXT")
             if "played" not in {r[1] for r in self.conn.execute("PRAGMA table_info(nd_playlist_songs)")}:  # < 0.15
                 self.conn.execute("ALTER TABLE nd_playlist_songs ADD COLUMN played REAL")
+            if "album" not in {r[1] for r in self.conn.execute("PRAGMA table_info(nd_songs)")}:  # < 0.16
+                self.conn.execute("ALTER TABLE nd_songs ADD COLUMN album TEXT")
             self.conn.commit()
 
     # -- policy ---------------------------------------------------------------------
@@ -143,6 +146,10 @@ class Lifecycle:
     def sync(self):
         """Read every user's signals now, then judge (keeping blocks current).
         Returns {user: summary or error}."""
+        with self._sync_lock:
+            return self._sync()
+
+    def _sync(self):
         out = {}
         lc = self.cfg.lifecycle
         # what's judged is all that needs reading (a playlist's activity comes from its own
@@ -171,11 +178,13 @@ class Lifecycle:
                         if plays or rating or starred:
                             user_rows.append((name, s["id"], plays, when(s.get("played")), rating, when(starred)))
                 playlists = nav.playlists()
-                self._store(name, started, songs + reference, user_rows, playlists, seen)
+                whole = read | ({*seen} if reference_needed else set())  # libraries read from end to end
+                self._store(name, started, songs + reference, user_rows, playlists, seen, whole)
                 reference_needed = False  # read; the next users skip it
                 out[name] = {"songs": len(songs), "with_signals": len(user_rows), "playlists": len(playlists)}
             except Exception as e:  # noqa: BLE001 - one user's failure doesn't stop the others
                 log.warning("reading %s's Navidrome signals failed: %s", name or "the owner", e)
+                name = name or self._owner_before()  # couldn't be named this time
                 with self.lock, self.conn:
                     self.conn.execute(
                         "INSERT INTO nd_sync (user, at, error) VALUES (?, ?, ?) "
@@ -183,6 +192,7 @@ class Lifecycle:
                         (name or "owner", started, str(e)),
                     )
                 out[name or "owner"] = {"error": str(e)}
+        self._forget_others(out)
         try:
             report = self.decide()  # keeps the block list current
             if self.gate and "upgrade" in report:
@@ -196,11 +206,24 @@ class Lifecycle:
             log.exception("judging tracks after the signals sync failed")
         return out
 
-    def _store(self, user, started, songs, user_rows, playlists, libraries):
+    def _owner_before(self):
+        """The one user's name as an earlier reading gave it (none are configured)."""
+        rows = [r for r in self.last_syncs() if r["user"] != "owner"]
+        return rows[0]["user"] if len(rows) == 1 else None
+
+    def _forget_others(self, users):
+        """Users no longer in the config (or an owner who couldn't be named once) have no
+        say: their old signals, or an old error, would hold up judging for ever."""
+        marks = ", ".join("?" * len(users)) or "NULL"
+        with self.lock, self.conn:
+            for table in ("nd_sync", "nd_user_songs", "nd_playlist_songs"):
+                self.conn.execute(f"DELETE FROM {table} WHERE user NOT IN ({marks})", (*users,))
+
+    def _store(self, user, started, songs, user_rows, playlists, libraries, whole=()):
         with self.lock, self.conn:
             self.conn.executemany(
-                "INSERT OR REPLACE INTO nd_songs (song_id, library, title, artist, mbid, created, synced) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO nd_songs (song_id, library, title, artist, mbid, created, synced, album) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         s["id"],
@@ -210,6 +233,7 @@ class Lifecycle:
                         s.get("musicBrainzId") or "",
                         when(s.get("created")),
                         started,
+                        s.get("album") or "",
                     )
                     for s, lib in songs
                 ],
@@ -225,7 +249,11 @@ class Lifecycle:
                     for sid in p["songs"]
                 ],
             )
-            # songs gone from Navidrome (not seen by any sync in two rounds)
+            # songs gone from a library just read in full: judged under an old ID, one would
+            # look never played
+            for library in whole:
+                self.conn.execute("DELETE FROM nd_songs WHERE library = ? AND synced < ?", (library, started))
+            # and from libraries nobody reads any more (not seen in two rounds)
             self.conn.execute(
                 "DELETE FROM nd_songs WHERE synced < ?", (started - 2 * max(self.cfg.lifecycle.signals_every_s, 60),)
             )
@@ -489,7 +517,7 @@ class Lifecycle:
         self._block(blocks, now)
         self._unblock(cleared)
         for songs, copies in twins.items():
-            report["duplicates"] += self._duplicates(songs, copies, signals, member)
+            report["duplicates"] += self._duplicates(songs, copies, signals, member, failed)
         if self.gate:
             self._album_view(report)
         if every:
@@ -521,12 +549,15 @@ class Lifecycle:
         report["superseded"] = [t for t in self.gate.superseded(outside) if t["path"] in here]
 
     @staticmethod
-    def _duplicates(songs, copies, signals, member):
+    def _duplicates(songs, copies, signals, member, failed=()):
         """Copies of one song with the same tags. Which file is which Navidrome song
         can't be told, so extra copies are proposed only when none of the songs has
         any plays, rating, star or playlist entry: then it doesn't matter which goes.
         The oldest file stays."""
-        used = any(signals.get(s) for s in songs) or any(sid in songs for _, sid in member)
+        used = bool(failed) or any(signals.get(s) for s in songs) or any(sid in songs for _, sid in member)
+        used_why = "played, rated or in a playlist: which file is which can't be told"
+        if failed:
+            used_why = f"{', '.join(failed)}'s signals couldn't be read"
 
         def age(t):
             try:
@@ -542,9 +573,7 @@ class Lifecycle:
                     **t,
                     "duplicate": "check by hand" if used else "removable",
                     "keep": keep["path"],
-                    "why": "played, rated or in a playlist: which file is which can't be told"
-                    if used
-                    else f"same tags as {os.path.basename(keep['path'])}, which stays",
+                    "why": used_why if used else f"same tags as {os.path.basename(keep['path'])}, which stays",
                 }
             )
         return out
@@ -592,6 +621,15 @@ class Lifecycle:
                     return b
         return None
 
+    def liked_by(self, song_id):
+        """The users who starred this song or rated it 4 or 5."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT user FROM nd_user_songs WHERE song_id = ? AND (starred IS NOT NULL OR rating >= 4) ORDER BY user",
+                (song_id or "",),
+            )
+            return [r["user"] for r in rows]
+
     def _unblock(self, keys):
         """Songs still here that a user no longer blocks (they changed their rating).
         Another copy of the same song being kept doesn't lift a block."""
@@ -614,7 +652,7 @@ class Lifecycle:
         current |= {t["id"]: {**t, "sup": True} for t in report.get("superseded", [])}
         current |= {t["id"]: {**t, "dup": True} for t in report.get("duplicates", []) if t["duplicate"] == "removable"}
         removed, refused = [], {}
-        for i in ids:
+        for i in dict.fromkeys(ids):
             t = current.get(i)
             if not t:
                 refused[i] = "not proposed for purging now (run the report again)"
@@ -623,12 +661,17 @@ class Lifecycle:
                 refused[i] = f"only loose tracks can be removed ({t['library']} is reported only)"
                 continue
             if t.get("sup"):  # playlists move to the album copy first
-                self._repoint(t["old_song"], t["new_song"])
+                stuck = self._repoint(t["old_song"], t["new_song"])
+                if stuck:  # deleting it now would lose those entries
+                    refused[i] = f"couldn't move {', '.join(stuck)}'s playlist entries to the album copy (see the log)"
+                    continue
             try:
                 self.library.unregister(t["path"])
             except Exception as e:  # noqa: BLE001
                 refused[i] = str(e)
                 continue
+            if self.jobs:
+                self.jobs.forget_path(t["path"])
             if t.get("sup"):
                 reason = f"superseded by the album {t['album']}"
             elif t.get("dup"):
@@ -649,21 +692,25 @@ class Lifecycle:
         return {"removed": removed, "refused": refused}
 
     def _repoint(self, old, new):
-        """Every user's own playlists: the album copy in place of the loose one."""
+        """Every user's own playlists: the album copy in place of the loose one. Returns
+        the users whose playlists couldn't be changed."""
+        stuck = []
         if not old:
-            return
+            return stuck
         for name, nav in self.users():
             try:
                 me = name or nav.username()
                 for p in nav.playlists():
-                    if old not in p["songs"] or (p.get("owner") and p["owner"] != me):
+                    if old not in p["songs"] or (p.get("owner") and p["owner"] != me) or p.get("readonly"):
                         continue
                     songs = [new if s == old else s for s in p["songs"]]
                     songs = [s for i, s in enumerate(songs) if s != new or songs.index(new) == i]  # once
                     nav.replace_playlist(p["id"], songs)
                     log.info("playlist %s (%s): %s now points at the album copy", p["name"], me, old)
-            except Exception as e:  # noqa: BLE001 - reckonerr's next sync re-points its own anyway
+            except Exception as e:  # noqa: BLE001 - the loose copy stays, and it's proposed again
                 log.warning("re-pointing %s's playlists failed: %s", name or "the owner", e)
+                stuck.append(name or "the owner")
+        return stuck
 
     def removed(self, limit=200):
         with self.lock:

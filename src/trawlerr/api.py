@@ -19,21 +19,35 @@ class TooLarge(Exception):
     """A request body past the route's limit (413)."""
 
 
+class BadRequest(ValueError):
+    """A request that can't be read at all (400, connection closed)."""
+
+
+def _no_constant(name):
+    raise BadRequest(f"{name} isn't a number trawlerr can use")
+
+
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"trawlerr/{__version__}"
+        timeout = 30  # seconds a connection may sit without sending: idle ones don't pile up
 
         def log_message(self, fmt, *args):
             # never the query string: ?apikey= would put a key in the log
             log.debug("%s %s", self.address_string(), re.sub(r"\?\S*", "", fmt % args))
 
         def _body(self, limit=100_000):
-            """The JSON body; TooLarge (413, connection closed) past `limit` bytes, so
-            nothing is left half-read on a kept-alive connection."""
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > limit:
+            """The JSON body, always an object; TooLarge (413, connection closed) past
+            `limit` bytes, so nothing is left half-read on a kept-alive connection."""
+            given = (self.headers.get("Content-Length") or "0").strip()
+            if not (given.isascii() and given.isdigit()):  # -1 would read until the client hangs up
+                raise BadRequest("bad Content-Length")
+            if int(given) > limit:
                 raise TooLarge
-            return json.loads(self.rfile.read(length) or b"{}")
+            body = json.loads(self.rfile.read(int(given)) or b"{}", parse_constant=_no_constant)
+            if not isinstance(body, dict):
+                raise BadRequest("the body must be a JSON object")
+            return body
 
         def _send(self, status, payload):
             body = json.dumps(payload).encode()
@@ -73,13 +87,15 @@ def make_handler(app):
                 return self._send(
                     403, {"error": "the fetch key can't do this: it needs the admin key or a signed-in user"}
                 )
+            if rec and rec.get("users") and method == "GET" and not web.LIMITED_GETS.fullmatch(path):
+                return self._send(403, {"error": f"this key only sees its own requests, for {', '.join(rec['users'])}"})
             if method == "POST" and how in ("session", "local") and self.headers.get(web.CSRF_HEADER) != "1":
                 return self._send(403, {"error": f"changes from the web UI need the {web.CSRF_HEADER} header"})
             try:
                 if method == "GET" and path == "/api/v1/queue":
                     return self._send(200, {"tracks": app.jobs.active()})
                 if method == "GET" and path == "/api/v1/history":
-                    before = float((query.get("before") or ["0"])[0]) or None
+                    before = (query.get("before") or [""])[0] or None
                     limit = max(1, min(500, int((query.get("limit") or ["100"])[0])))
                     return self._send(200, {"tracks": app.jobs.history(limit, before)})
                 if method == "GET" and path == "/api/v1/system/status":
@@ -96,7 +112,9 @@ def make_handler(app):
                 if method == "POST" and path == "/api/v1/requests":
                     body = self._body(1_000_000)
                     if rec:
-                        if not may_act_for(rec, body.get("user")):
+                        tracks = body.get("tracks") if isinstance(body.get("tracks"), list) else []
+                        named = [t["user"] for t in tracks if isinstance(t, dict) and t.get("user") is not None]
+                        if not all(may_act_for(rec, u) for u in (body.get("user"), *named)):
                             return self._send(403, {"error": f"this key may only act for {', '.join(rec['users'])}"})
                         body["client"] = rec["name"]
                     job_id = app.jobs.submit(
@@ -114,6 +132,12 @@ def make_handler(app):
                         return self._send(403, {"error": "this key can only answer requests it made"})
                 if method == "POST" and m:
                     body = self._body(100_000)
+                    if how == "fetch" and body.get("action") == "reject":
+                        n = int(m.group(2))
+                        song = next((t.get("navidrome_id") for t in (job or {}).get("tracks", []) if t["n"] == n), None)
+                        fans = app.lifecycle.liked_by(song)
+                        if fans:  # rejecting deletes the file: not a bot's call once someone likes it
+                            return self._send(409, {"error": f"{', '.join(fans)} starred or rated it: it stays"})
                     try:
                         app.jobs.decide(m.group(1), int(m.group(2)), body)
                     except KeyError:
@@ -124,6 +148,8 @@ def make_handler(app):
                 m = re.fullmatch(r"/api/v1/requests/([0-9a-f]+)", path)
                 if method == "GET" and m:
                     job = app.jobs.get(m.group(1))
+                    if job and rec and rec.get("users") and not owns(job):
+                        return self._send(403, {"error": "this key can only see requests it made"})
                     return self._send(200, job) if job else self._send(404, {"error": "no such request"})
                 if method == "GET" and path == "/api/v1/library/check":
                     q = {k: v[0] for k, v in query.items()}
@@ -266,11 +292,8 @@ def make_handler(app):
                 return self._send(404, {"error": "not found"})
             except TooLarge:
                 raise
-            except (ValueError, json.JSONDecodeError) as e:
+            except ValueError as e:  # a bad body too
                 return self._send(400, {"error": str(e)})
-            except Exception as e:
-                log.exception("request failed")
-                return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
         def _handle(self, method):
             try:
@@ -278,6 +301,16 @@ def make_handler(app):
             except TooLarge:
                 self.close_connection = True  # the rest of the body is still unread
                 self._send(413, {"error": "request too large"})
+            except ValueError as e:  # outside the routes: a bad address, or signing in
+                self.close_connection = True
+                self._send(400, {"error": str(e)})
+            except (ConnectionError, TimeoutError):  # the client left, or never finished asking
+                self.close_connection = True
+            except Exception as e:
+                log.exception("request failed")
+                self.close_connection = True
+                # the details are for the log: they can name paths and addresses inside
+                self._send(500, {"error": f"trawlerr hit an unexpected {type(e).__name__}: see its log"})
 
         def do_GET(self):
             self._handle("GET")

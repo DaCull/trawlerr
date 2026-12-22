@@ -440,7 +440,7 @@ def test_musicbrainz_retries_wait_at_least_two_seconds(monkeypatch):
             raise urllib.error.HTTPError(req.full_url, 503, "busy", {"Retry-After": "1"}, io.BytesIO(b""))
         return io.BytesIO(b'{"ok": true}')
 
-    monkeypatch.setattr(util.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(util._opener, "open", fake_urlopen)
     monkeypatch.setattr(util.time, "sleep", pauses.append)
     assert util.http_json("GET", "http://mb/x", retries=6, backoff=lambda n: n + 2, min_pause=2.0) == {"ok": True}
     assert pauses == [2.0, 2.0]  # Retry-After: 1 is raised to the 2 s floor

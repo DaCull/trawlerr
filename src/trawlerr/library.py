@@ -31,6 +31,12 @@ LOCKED_WAITS_S = (5, 10, 20, 30, 45, 60)
 _register_lock = threading.Lock()
 
 
+def inside(path, root):
+    """Is this file in that folder, once links are followed?"""
+    root = os.path.realpath(root)
+    return os.path.commonpath([root, os.path.realpath(path)]) == root
+
+
 def _locked(e):
     return "database is locked" in str(e) or "database is busy" in str(e)
 
@@ -51,6 +57,7 @@ class MusefsLibrary:
         self.binary = cfg.musefs_binary
         self.loose_db = cfg.loose_db
         self.stores = [cfg.loose_db, *cfg.other_dbs]
+        self.downloads_dir = None  # set by App: the only folder files may be deleted from
 
     # -- the check -------------------------------------------------------
     @staticmethod
@@ -244,23 +251,28 @@ class MusefsLibrary:
     # -- removing a rejected file ----------------------------------------------
     def unregister(self, path, keep_dir=None):
         """Forget a fetched file and delete it: the requester said it's the wrong one.
-        Only ever for files in the loose store (trawlerr's own downloads)."""
+        Only ever for files in the loose store and inside slskd's downloads folder
+        (trawlerr's own downloads); that folder itself is never removed."""
         from musefs_common import paths, store
 
-        conn = store.connect(self.loose_db)
-        try:
-            store.check_schema_version(conn)
-            tid = store.track_id_for_path(conn, paths.realpath_key(path))
-            if tid is None:
-                raise RuntimeError(f"{path} isn't in the loose library")
-            store.delete_tracks(conn, [tid])
-            conn.commit()
-        finally:
-            conn.close()
-        if os.path.exists(path):
-            os.remove(path)
+        root = self.downloads_dir or keep_dir
+        if root and not inside(path, root):
+            raise RuntimeError(f"{path} isn't in the downloads folder ({root}): remove it yourself if it should go")
+        with _register_lock:
+            conn = store.connect(self.loose_db)
+            try:
+                store.check_schema_version(conn)
+                tid = store.track_id_for_path(conn, paths.realpath_key(path))
+                if tid is None:
+                    raise RuntimeError(f"{path} isn't in the loose library")
+                store.delete_tracks(conn, [tid])
+                if os.path.exists(path):  # before the commit: if it can't go, the store keeps it too
+                    os.remove(path)
+                conn.commit()
+            finally:
+                conn.close()
         folder = os.path.dirname(path)
-        if keep_dir and os.path.realpath(folder) == os.path.realpath(keep_dir):
+        if root and os.path.realpath(folder) == os.path.realpath(root):
             return
         try:
             os.rmdir(folder)  # only if that left it empty

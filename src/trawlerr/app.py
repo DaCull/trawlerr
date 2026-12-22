@@ -24,6 +24,8 @@ class App:
         self.mb = mb or MusicBrainz(cfg.musicbrainz, Cache(cfg.server.database))
         self.slskd = slskd or Slskd(cfg.slskd)
         self.library = library or make_library(cfg.library)
+        if library is None:
+            self.library.downloads_dir = cfg.slskd.downloads_dir
         self.navidrome = navidrome or Navidrome(cfg.navidrome)
         self.acquirer = Acquirer(cfg, self.mb, self.slskd, self.library, self.navidrome, **acquirer_kw)
         self.remembered = self.acquirer.remembered = Remembered(cfg.server.database)

@@ -17,13 +17,20 @@ releases (0.x): there are no backported fixes.
 - **The admin key and the web UI** control everything, including approving album
   downloads onto the tracker account and deleting files in the loose library. Give
   bots the fetch key (`[server] fetch_api_key`), which can only read, ask for
-  tracks and answer their reviews.
+  tracks and answer their reviews. Rejecting a wrong download deletes that file, so a
+  bot can't once someone has starred it or rated it 4 or 5. A key limited to some
+  users sees only its own requests, and can't act for anyone else.
 - **The web UI** uses a password stored hashed (PBKDF2) in trawlerr's database,
   HttpOnly SameSite=Strict session cookies, a header check on every change, and a
-  strict Content-Security-Policy. `[web] local_no_auth` is off by default and never
-  applies to requests that came through a reverse proxy.
-- **Files**: trawlerr only deletes files it registered in the loose library, and
-  only paths inside slskd's downloads folder.
+  strict Content-Security-Policy. `[web] local_no_auth` is off by default, and never
+  applies to requests that came through a reverse proxy or that asked for this machine
+  by a public name (so a website can't pose as local). Behind Docker's port
+  publishing some outside connections can still look local: leave it off if the port
+  can be reached from anywhere you don't trust.
+- **Files**: trawlerr only deletes files that are both registered in the loose library
+  and inside slskd's downloads folder.
+- **Keys**: they're left out of errors, logs and the API, and never follow a redirect
+  to another server.
 - **Transport**: trawlerr speaks plain HTTP. Keep it on a private network, and put
   a reverse proxy or VPN that provides TLS in front of anything reached from
   elsewhere.

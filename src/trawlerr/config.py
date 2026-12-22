@@ -1,5 +1,6 @@
 """trawlerr's configuration: one TOML file, with secrets also accepted from the environment."""
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -177,6 +178,7 @@ def load(path=None):
         for key, value in values.items():
             if not hasattr(target, key):
                 raise ValueError(f"unknown setting {section}.{key} in {path}")
+            check_type(f"{section}.{key}", getattr(target, key), value)
             setattr(target, key, value)
     lc = cfg.lifecycle
     lc.rules = parse_rules(lc.rules, "[[lifecycle.rules]]") if lc.rules else list(DEFAULT_RULES)
@@ -185,6 +187,22 @@ def load(path=None):
         if os.environ.get(env):
             setattr(getattr(cfg, section), key, os.environ[env])
     return cfg
+
+
+def check_type(name, default, value):
+    """A setting must be the kind of value its default is: `local_no_auth = "false"`
+    is a text, and any text would count as true."""
+    kinds = {bool: "true or false", int: "a whole number", float: "a number", str: "a text", list: "a list"}
+    fits = {
+        bool: isinstance(value, bool),
+        int: isinstance(value, int) and not isinstance(value, bool),
+        float: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value),
+        str: isinstance(value, str),
+        list: isinstance(value, list),
+        dict: isinstance(value, dict),
+    }
+    if not fits.get(type(default), True):
+        raise ValueError(f"{name} must be {kinds.get(type(default), 'a table')} (not {value!r})")
 
 
 def _whole(value, least=0):
@@ -213,8 +231,13 @@ def validate(cfg: "Config") -> None:
         if not _whole(getattr(g, k)):
             raise ValueError(f"gate.{k} must be a whole number, 0 or more")
     for k in ("size_per_day_gb", "size_per_week_gb"):
-        if not isinstance(getattr(g, k), (int, float)) or isinstance(getattr(g, k), bool) or getattr(g, k) < 0:
+        v = getattr(g, k)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
             raise ValueError(f"gate.{k} must be a number of gigabytes, 0 or more")
+    a = cfg.acquire
+    for k in ("max_parallel", "track_timeout_s", "start_timeout_s", "max_candidates", "review_window_s"):
+        if not _whole(getattr(a, k), 1):
+            raise ValueError(f"acquire.{k} must be a whole number, 1 or more")
     if not isinstance(cfg.web.session_days, int) or cfg.web.session_days < 1:
         raise ValueError("web.session_days must be a whole number, 1 or more")
     if not _whole(lc.signals_every_s, 300):

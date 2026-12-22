@@ -83,8 +83,23 @@ class RateLimiter:
 
 class HttpError(Exception):
     def __init__(self, status, url, body=""):
+        url = url.split("?")[0]  # the query can hold a key (Navidrome's), and errors get logged and shown
         super().__init__(f"HTTP {status} for {url}: {body[:200]}")
         self.status, self.url, self.body = status, url, body
+
+
+class _SameServerRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only within the same server: the key in the header (or the
+    query) would go along to wherever it points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl)[:2] != urllib.parse.urlsplit(req.full_url)[:2]:
+            where = newurl.split("?")[0]
+            raise urllib.error.HTTPError(req.full_url, code, f"redirect to {where} refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_SameServerRedirects)
 
 
 def http_json(
@@ -110,11 +125,11 @@ def http_json(
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, method=method, data=data, headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _opener.open(req, timeout=timeout) as r:
                 raw = r.read()
                 return json.loads(raw) if raw.strip() else None
         except urllib.error.HTTPError as e:
-            text = e.read().decode(errors="replace")
+            text = e.read().decode(errors="replace") or str(e.reason)
             if e.code in retry_on and attempt < retries:
                 time.sleep(max(min_pause, retry_pause(e.headers.get("Retry-After"), attempt, backoff)))
                 continue

@@ -168,28 +168,38 @@ class Jobs:
         """settings: the request's own review_window, on_timeout and queue_wait, if any.
         owner: the key that made it ("fetch" for the config's fetch key, "key:<id>" for
         a named one), so a fetch key can be held to answering only its own requests."""
-        if not tracks:
-            raise ValueError("no tracks given")
+        if not isinstance(tracks, list) or not tracks:
+            raise ValueError("no tracks given (tracks is a list)")
+        if client is not None and not isinstance(client, str):
+            raise ValueError("client must be a name")
         if len(tracks) > MAX_TRACKS_PER_JOB:
             raise ValueError(f"at most {MAX_TRACKS_PER_JOB} tracks per job")
         base = self._review_settings(settings or {}, {})
         per_track = []
         for t in tracks:
+            check_words(t)
             if not (t.get("mbid") or t.get("isrc") or (t.get("artist") and t.get("title"))):
                 raise ValueError("each track needs an mbid, an isrc, or an artist and a title")
             per_track.append(self._review_settings(t, base))
         job_id = uuid.uuid4().hex[:12]
         now = self.now()
-        self._exec("INSERT INTO jobs (id, created, client, owner) VALUES (?, ?, ?, ?)", (job_id, now, client, owner))
-        ids = []
+        rows = []
         for pos, t in enumerate(tracks):
             req = {k: t.get(k) for k in REQUEST_KEYS if t.get(k) is not None}
             ctx = {"review": bool(t.get("review", review)), "queue_wait": self.queue_wait_s, **per_track[pos]}
-            cur = self._exec(
-                "INSERT INTO items (job_id, position, request, state, updated, ctx) VALUES (?, ?, ?, 'queued', ?, ?)",
-                (job_id, pos, json.dumps(req), now, json.dumps(ctx)),
+            rows.append((job_id, pos, json.dumps(req), now, json.dumps(ctx)))
+        with self.lock, self.conn:  # all of it or nothing: a stop halfway can't leave half a request
+            self.conn.execute(
+                "INSERT INTO jobs (id, created, client, owner) VALUES (?, ?, ?, ?)", (job_id, now, client, owner)
             )
-            ids.append(cur.lastrowid)
+            ids = [
+                self.conn.execute(
+                    "INSERT INTO items (job_id, position, request, state, updated, ctx) "
+                    "VALUES (?, ?, ?, 'queued', ?, ?)",
+                    row,
+                ).lastrowid
+                for row in rows
+            ]
         for item_id in ids:
             self.pool.submit(self._work, item_id)
         return job_id
@@ -267,11 +277,11 @@ class Jobs:
         state, ctx = self._state(row), load_ctx(row["ctx"])
         req = load_ctx(row["request"])
 
-        if state == PARKED and action in ("cancel", "retry"):  # stop waiting for the uploader
-            self.acquirer.cancel_parked(ctx.pop("parked"))
-            if action == "cancel":
-                self._update(row, state, "cancelled", ctx, result={"state": "cancelled", "reason": "cancelled"})
-                return
+        parked = ctx.pop("parked", None) if state == PARKED and action in ("cancel", "retry") else None
+        if parked and action == "cancel":  # stop waiting for the uploader
+            self._update(row, state, "cancelled", ctx, result={"state": "cancelled", "reason": "cancelled"})
+            self._stop_waiting(parked)
+            return
         if action in ("accept", "pick", "another", "cancel"):
             if state == "expired":
                 self._set_expired(row)
@@ -283,7 +293,7 @@ class Jobs:
             if action == "pick":
                 n = body.get("candidate")
                 count = len((ctx.get("proposal") or {}).get("candidates") or [])
-                if not isinstance(n, int) or not 0 <= n < count:
+                if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n < count:
                     raise ValueError(f"candidate must be a number from 0 to {count - 1}")
             if action == "cancel":
                 ctx.pop("proposal", None)
@@ -294,10 +304,15 @@ class Jobs:
             if state != "fetched":
                 raise Conflict(f"only a fetched track can be rejected; this one is {state}")
             result = load_ctx(row["result"])
-            self.acquirer.reject(result.get("path"), result.get("source") or {}, ctx)
+            try:
+                self.acquirer.reject(result.get("path"), result.get("source") or {}, ctx)
+            except RuntimeError as e:  # gone already (cleaned up), or not trawlerr's to delete
+                raise Conflict(str(e)) from None
+            self.forget_path(result.get("path"))
         elif action == "retry":
             if state in ("queued", "working"):
                 raise Conflict(f"the track is {state}; wait for it to finish")
+            check_words(body)
             new = {k: body[k] for k in REQUEST_KEYS if body.get(k) is not None}
             if not new:
                 raise ValueError("retry needs new wording (artist, title, album) or an mbid")
@@ -308,7 +323,19 @@ class Jobs:
             if "review" in body:
                 ctx["review"] = bool(body["review"])
         self._update(row, state, "queued", ctx, req=req, progress=f"{action}: queued")
+        if parked:  # retried with other words: the old download isn't wanted any more
+            self._stop_waiting(parked)
         self.pool.submit(self._work, row["id"])
+
+    def _stop_waiting(self, parked):
+        try:
+            self.acquirer.cancel_parked(parked)
+        except StoredStateError as e:  # nothing readable to cancel
+            log.info("not cancelled in slskd: %s", e)
+
+    def forget_path(self, path):
+        """A fetched file is gone: its Navidrome song isn't looked up any more."""
+        self._exec("DELETE FROM fetched_paths WHERE path = ?", (path,))
 
     def _update(self, row, expected, state, ctx, req=None, result=None, progress=""):
         with self.lock:
@@ -347,7 +374,11 @@ class Jobs:
             ctx = load_ctx(row["ctx"])
             proposal = ctx.get("proposal") or {}
             window = self._window(ctx)
-            if self.now() - proposal.get("searched_at", 0) <= window:
+            if not readable(proposal):  # damaged, or another version's: it can only be asked again
+                self._set_expired(row)
+                acted += 1
+                continue
+            if self.now() - proposal["searched_at"] <= window:
                 continue
             how = ctx.get("on_timeout", "expire")
             try:
@@ -475,7 +506,7 @@ class Jobs:
         if state == WAITING:
             out["review"] = review_view(ctx["proposal"], self._window(ctx), ctx.get("on_timeout", "expire"))
         if state == PARKED and ctx.get("parked"):
-            out["waiting_until"] = ctx["parked"]["until"]
+            out["waiting_until"] = ctx["parked"].get("until")
         return out
 
     def get(self, job_id):
@@ -517,13 +548,17 @@ class Jobs:
         return [self._listed(r) for r in rows if self._state(r) not in FINAL]
 
     def history(self, limit=100, before=None):
-        """Finished tracks, newest first; `before` (a time) pages back."""
+        """Finished tracks, newest first; `before` (the last one's `cursor`, or a time)
+        pages back. The cursor tells apart tracks that finished at the same moment."""
+        at, _, item = str(before or "inf").partition(":")
+        at, item = float(at), int(item or 0)
         rows = self._query(
             "SELECT i.*, j.client FROM items i JOIN jobs j ON j.id = i.job_id "
-            f"WHERE i.state IN ({', '.join('?' * len(FINAL))}) AND i.updated < ? ORDER BY i.updated DESC LIMIT ?",
-            (*FINAL, before or float("inf"), limit),
+            f"WHERE i.state IN ({', '.join('?' * len(FINAL))}) AND (i.updated < ? OR (i.updated = ? AND i.id < ?)) "
+            "ORDER BY i.updated DESC, i.id DESC LIMIT ?",
+            (*FINAL, at, at, item, limit),
         )
-        return [self._listed(r) for r in rows]
+        return [{**self._listed(r), "cursor": f"{r['updated']!r}:{r['id']}"} for r in rows]
 
     def _listed(self, r):
         ctx = load_ctx(r["ctx"])
@@ -543,6 +578,21 @@ class Jobs:
     def shutdown(self):
         self._stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def check_words(t):
+    """A track's wording as it should be: texts, and a length in seconds (ValueError)."""
+    if not isinstance(t, dict):
+        raise ValueError("each track must be an object")  # noqa: TRY004 - a 400, not a bug
+    for k in REQUEST_KEYS:
+        v = t.get(k)
+        if v is None:
+            continue
+        if k == "length":
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
+                raise ValueError("length must be a number of seconds")
+        elif not isinstance(v, str) or len(v) > 1000:
+            raise ValueError(f"{k} must be a text of at most 1000 characters")
 
 
 def load_ctx(text):

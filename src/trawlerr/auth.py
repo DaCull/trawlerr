@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
     token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL
 );
 """
-ITERATIONS = 240_000
+ITERATIONS = 600_000  # an older hash is redone at the next sign-in
 COOKIE = "trawlerr_session"
 FAILURES_ALLOWED = 5  # wrong passwords per address before a pause
 FAILURE_WINDOW_S = 300.0
@@ -37,6 +37,7 @@ class Auth:
     def __init__(self, db_path: str, session_days: int = 30, now: Callable[[], float] = time.time) -> None:
         self.conn = connect(db_path)
         self.lock = threading.RLock()
+        self._login_lock = threading.Lock()  # one guess at a time, so none slips past the limit
         self.session_s = max(1, session_days) * 86400.0
         self.now = now
         self.failures: dict[str, list[float]] = {}
@@ -65,11 +66,14 @@ class Auth:
     def set_password(self, username: str, password: str) -> None:
         if len(password) < 8:
             raise ValueError("use at least 8 characters")
-        salt = secrets.token_bytes(16)
         self._set("username", username.strip() or "admin")
-        self._set("password", f"pbkdf2_sha256${ITERATIONS}${salt.hex()}${_hash_password(password, salt)}")
+        self._store_password(password)
         with self.lock, self.conn:  # a new password signs everyone out
             self.conn.execute("DELETE FROM web_sessions")
+
+    def _store_password(self, password: str) -> None:
+        salt = secrets.token_bytes(16)
+        self._set("password", f"pbkdf2_sha256${ITERATIONS}${salt.hex()}${_hash_password(password, salt)}")
 
     def clear_password(self) -> None:
         self._set("password", None)
@@ -93,9 +97,14 @@ class Auth:
 
     def login(self, username: str, password: str, address: str = "") -> str | None:
         """A new session token, or None for a wrong name or password."""
+        with self._login_lock:
+            return self._login(username, password, address)
+
+    def _login(self, username: str, password: str, address: str) -> str | None:
         if self.blocked(address):
             return None
-        name_ok = hmac.compare_digest(username.strip().casefold(), self.username().casefold())
+        name, password = username.strip().casefold(), password.encode(errors="replace").decode()
+        name_ok = hmac.compare_digest(name.encode(errors="replace"), self.username().casefold().encode())
         if not (self._password_ok(password) and name_ok):
             now = self.now()
             if len(self.failures) > 1000:  # many addresses: forget the ones whose window has passed
@@ -103,6 +112,8 @@ class Auth:
             self.failures.setdefault(address, []).append(now)
             return None
         self.failures.pop(address, None)
+        if int((self._get("password") or "").split("$")[1]) < ITERATIONS:
+            self._store_password(password)
         token = secrets.token_urlsafe(32)
         now = self.now()
         with self.lock, self.conn:
