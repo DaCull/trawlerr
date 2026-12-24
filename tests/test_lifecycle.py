@@ -50,6 +50,14 @@ class FakeNav:
     def playlists(self):
         return self.playlists_.get(self.key, [])
 
+    def marks(self, song_id):
+        mine = self.per_user.get(self.key, {}).get(song_id, {})
+        return bool(mine.get("starred")), mine.get("userRating", 0)
+
+    def mark(self, song_id, starred=False, rating=0):
+        mine = self.per_user.setdefault(self.key, {}).setdefault(song_id, {})
+        mine |= ({"starred": "now"} if starred else {}) | ({"userRating": rating} if rating else {})
+
     def replace_playlist(self, playlist_id, songs):
         for p in self.playlists_.get(self.key, []):
             if p["id"] == playlist_id:
@@ -577,7 +585,19 @@ def test_a_superseded_loose_copy_moves_playlists_then_goes(world, tmp_path):
     out = lc.remove([sup["id"]])
     assert out["removed"][0]["reason"] == "superseded by the album Example Band - Daylight"
     assert nav.playlists_["guest-key"][0]["songs"] == ["s4", "s6", "m3"]  # same place, album copy
+    assert nav.per_user["guest-key"]["m3"].keys() == {"starred"}  # each user's own marks came along
+    assert nav.per_user["me-key"]["m3"] == {"userRating": 1}
     assert lib.unregistered == ["/dl/2.mp3"]
+
+
+def test_the_album_copys_own_rating_wins(world, tmp_path):
+    lc, nav, _, _, gate = album_world(world, tmp_path)
+    nav.per_user["me-key"]["m3"] = {"userRating": 4}
+    lc.sync()
+    gate.decide([gate.requests()[0]["id"]], "approve")
+    lc.sync()
+    assert lc.remove([lc.decide()["superseded"][0]["id"]])["removed"]
+    assert nav.per_user["me-key"]["m3"] == {"userRating": 4}
 
 
 def test_superseded_copies_can_go_automatically_or_stay(world, tmp_path):

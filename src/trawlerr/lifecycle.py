@@ -662,10 +662,12 @@ class Lifecycle:
             if not t["path"]:
                 refused[i] = f"only loose tracks can be removed ({t['library']} is reported only)"
                 continue
-            if t.get("sup"):  # playlists move to the album copy first
+            if t.get("sup"):  # playlists, favourites and ratings move to the album copy first
                 stuck = self._repoint(t["old_song"], t["new_song"])
                 if stuck:  # deleting it now would lose those entries
-                    refused[i] = f"couldn't move {', '.join(stuck)}'s playlist entries to the album copy (see the log)"
+                    refused[i] = (
+                        f"couldn't move {', '.join(stuck)}'s playlists, favourites or ratings to the album copy (see the log)"
+                    )
                     continue
             try:
                 self.library.unregister(t["path"])
@@ -694,13 +696,18 @@ class Lifecycle:
         return {"removed": removed, "refused": refused}
 
     def _repoint(self, old, new):
-        """Every user's own playlists: the album copy in place of the loose one. Returns
-        the users whose playlists couldn't be changed."""
+        """The album copy takes the loose one's place for every user: in their own
+        playlists, and with their favourite and rating (one it already has stays).
+        Returns the users this couldn't be done for."""
         stuck = []
         if not old:
             return stuck
         for name, nav in self.users():
             try:
+                starred, rating = nav.marks(old)
+                if starred or rating:
+                    has_star, has_rating = nav.marks(new)
+                    nav.mark(new, starred and not has_star, 0 if has_rating else rating)
                 me = name or nav.username()
                 for p in nav.playlists():
                     if old not in p["songs"] or (p.get("owner") and p["owner"] != me) or p.get("readonly"):
@@ -710,7 +717,7 @@ class Lifecycle:
                     nav.replace_playlist(p["id"], songs)
                     log.info("playlist %s (%s): %s now points at the album copy", p["name"], me, old)
             except Exception as e:  # noqa: BLE001 - the loose copy stays, and it's proposed again
-                log.warning("re-pointing %s's playlists failed: %s", name or "the owner", e)
+                log.warning("moving %s's playlists, favourites and ratings failed: %s", name or "the owner", e)
                 stuck.append(name or "the owner")
         return stuck
 

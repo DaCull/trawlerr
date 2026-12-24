@@ -104,6 +104,18 @@ class Navidrome:
             )
         return out
 
+    def marks(self, song_id):
+        """This user's favourite and rating for one song: (starred, 0 to 5)."""
+        song = self._call("getSong", id=song_id).get("song", {})
+        return bool(song.get("starred")), int(song.get("userRating") or 0)
+
+    def mark(self, song_id, starred=False, rating=0):
+        """Add a favourite and/or a rating."""
+        if starred:
+            self._call("star", id=song_id)
+        if rating:
+            self._call("setRating", id=song_id, rating=rating)
+
     def replace_playlist(self, playlist_id, song_ids):
         """Set a playlist's songs, in order (only its owner may)."""
         self._call("createPlaylist", playlistId=playlist_id, songId=list(song_ids))
