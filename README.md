@@ -12,7 +12,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.16, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
+Status: v0.17, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
 (audio files are never modified; tags live in the musefs store). Media server:
 Navidrome.
 
@@ -242,6 +242,10 @@ as a matrix; keys are only shown as set or not) and **System → Status** (wheth
 slskd, Navidrome, Lidarr and MusicBrainz answer, the background tasks with
 **Run now**, and the version). Album decisions made in the page are recorded
 under the signed-in name.
+
+Click a column heading to sort by it, again to reverse it, and a third time for the
+page's own order. Track and album columns also sort by artist. Each browser remembers
+its own choices. History sorts the tracks loaded so far.
 
 **Settings → Gate** and **Settings → Lifecycle** can be changed in the page (as
 in the *arr apps), the lifecycle rules matrix included (add, remove and reorder

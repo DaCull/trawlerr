@@ -54,6 +54,10 @@ select.btn { padding-right: 8px; }
 .box { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .t { width: 100%; min-width: 760px; border-collapse: separate; border-spacing: 0; font-size: 14px; }
 .t thead th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; padding: 10px 12px; border-bottom: 1px solid var(--line-strong); }
+.under { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sort { font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; background: none; border: 0; padding: 0; margin-right: 14px; cursor: pointer; white-space: nowrap; }
+.sort:hover, .sort.on { color: var(--text); }
+.sort .arrow { display: inline-block; min-width: 1em; margin-left: 4px; font-size: 9px; vertical-align: 1px; }
 .t tbody th { text-align: left; font-weight: 500; }
 .t td, .t tbody th { padding: 12px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
 .t tbody tr:last-child td, .t tbody tr:last-child th { border-bottom: none; }

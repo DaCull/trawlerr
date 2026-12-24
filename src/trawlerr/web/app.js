@@ -152,11 +152,81 @@ function head(title, lede, ...tools) {
   return h("div", { class: "head" }, h("h1", {}, title), lede ? h("span", { class: "lede" }, lede) : null, h("div", { class: "tools" }, tools));
 }
 
-function table(cols, rows, empty) {
-  return h("div", { class: "box" }, h("table", { class: "t" },
-    h("thead", {}, h("tr", {}, cols.map(([title, width]) => h("th", { scope: "col", width }, title)))),
-    h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { class: "empty", colspan: cols.length }, empty)))));
+// -- tables: click a heading to sort --------------------------------------------------------
+// A column is [title, width, options]. Options: `first: "desc"` starts with the newest or
+// largest; `also: [[title, key, first]]` adds a second way to sort the same column. A cell sorts by
+// its text unless sortable() gave it a value; empty values always come last.
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const SORT_KEY = "trawlerr.sort";
+let sorts = {};
+try { sorts = JSON.parse(localStorage.getItem(SORT_KEY)) || {}; } catch { /* not allowed or not readable: start fresh */ }
+
+function sortable(td, value, also = {}) {
+  td.sortValues = { "": value, ...also };
+  return td;
 }
+const byArtist = (name) => ({ artist: (name || "").replace(/^the\s+/i, "") });
+function sortValue(tr, col, key) {
+  const td = tr.children[col];
+  const v = td?.sortValues && key in td.sortValues ? td.sortValues[key] : td?.textContent.trim();
+  return v === undefined || v === null || v === "" || v === "—" || v === "?" ? null : v;
+}
+function sortRows(rows, col, key, dir) {
+  const keyed = rows.map((tr) => [sortValue(tr, col, key), tr]);
+  const sign = dir === "desc" ? -1 : 1;
+  keyed.sort(([a], [b]) => {
+    if (a === null || b === null) return (a === null) - (b === null);
+    return sign * (typeof a === "number" && typeof b === "number" ? a - b : collator.compare(String(a), String(b)));
+  });
+  return keyed.map(([, tr]) => tr);
+}
+
+// `id` names the table, so its order is remembered; `pick` adds a column of tick boxes;
+// `limit` shows that many rows, counted after sorting.
+function table(cols, rows, empty, { id = null, pick = false, limit = Infinity } = {}) {
+  const body = h("tbody"), tbl = h("table", { class: "t" }), shift = pick ? 1 : 0;
+  const heads = cols.map(([title, width, opts = {}], i) => {
+    const ways = id && title && opts.sort !== false ? [[title, "", opts.first], ...(opts.also || [])] : [];
+    const buttons = ways.map(([label, key, start]) => {
+      const btn = h("button", { class: "sort", type: "button", title: `Sort by ${label.toLowerCase()}` }, label, h("span", { class: "arrow", "aria-hidden": "true" }));
+      btn.addEventListener("click", () => {
+        const first = start || "asc", other = first === "asc" ? "desc" : "asc";
+        const now = sorts[id], same = now && now.col === title && now.key === key;
+        // first one way, then the other, then back to the page's own order
+        if (!same) sorts[id] = { col: title, key, dir: first };
+        else if (now.dir === first) sorts[id] = { col: title, key, dir: other };
+        else delete sorts[id];
+        try { localStorage.setItem(SORT_KEY, JSON.stringify(sorts)); } catch { /* it lasts until the page closes */ }
+        draw();
+      });
+      return { btn, key, title, col: i + shift };
+    });
+    return { th: h("th", { scope: "col", width }, buttons.length ? buttons.map((b) => b.btn) : title), buttons };
+  });
+  function draw() {
+    const now = id && sorts[id];
+    let shown = rows;
+    for (const { th, buttons } of heads) {
+      th.removeAttribute("aria-sort");
+      for (const { btn, key, title, col } of buttons) {
+        const on = now && now.col === title && now.key === key;
+        btn.lastChild.textContent = on ? (now.dir === "asc" ? "▲" : "▼") : "";
+        btn.classList.toggle("on", Boolean(on));
+        if (on) {
+          th.setAttribute("aria-sort", now.dir === "asc" ? "ascending" : "descending");
+          shown = sortRows(rows, col, key, now.dir);
+        }
+      }
+    }
+    body.replaceChildren(...(rows.length ? shown.slice(0, limit) : [h("tr", {}, h("td", { class: "empty", colspan: cols.length + shift }, empty))]));
+  }
+  tbl.append(h("thead", {}, h("tr", {}, pick ? h("th", { class: "pick", scope: "col" }, pick === "none" ? null : checkAll(tbl)) : null, heads.map((x) => x.th))), body);
+  draw();
+  const box = h("div", { class: "box" }, tbl);
+  box.addRows = (more) => { rows = [...rows, ...more]; draw(); };
+  return box;
+}
+const ARTIST = { also: [["Artist", "artist"]] };
 
 // -- tracks ------------------------------------------------------------------------------
 const STATES = {
@@ -184,6 +254,11 @@ function whoCell(t) {
   return h("div", { class: "two" }, h("span", {}, t.client || "?"), t.user ? h("span", { class: "sub" }, `for ${t.user}`) : null);
 }
 
+function trackTd(t) {
+  const r = t.request || {}, rec = t.recording || {};
+  return sortable(h("td", {}, trackCell(t)), r.title || rec.title || r.mbid || r.isrc, byArtist(r.artist || rec.artist));
+}
+
 async function cancel(t) {
   try {
     await api(`/api/v1/requests/${t.job}/tracks/${t.n}`, { method: "POST", body: { action: "cancel" } });
@@ -195,12 +270,12 @@ async function cancel(t) {
 async function pageQueue() {
   const { tracks } = await api("/api/v1/queue");
   const rows = tracks.map((t) => h("tr", {},
-    h("td", {}, trackCell(t)), h("td", {}, stateCell(t)), h("td", {}, sourceCell(t)), h("td", {}, whoCell(t)),
+    trackTd(t), h("td", {}, stateCell(t)), h("td", {}, sourceCell(t)), h("td", {}, whoCell(t)),
     h("td", {}, t.state === "awaiting_review" ? h("a", { class: "btn small primary", href: "#/wanted/review" }, "Review")
       : t.state === "waiting_for_uploader" ? h("button", { class: "btn small", onclick: () => cancel(t) }, "Cancel") : null)));
   return [
     head("Queue", "Tracks trawlerr is working on, or waiting for someone", h("button", { class: "btn", onclick: render }, "Refresh")),
-    table([["Track", "32%"], ["Status", "32%"], ["Source", "14%"], ["Requested by", "14%"], ["", "8%"]], rows, "Nothing in the queue."),
+    table([["Track", "32%", ARTIST], ["Status", "32%"], ["Source", "14%"], ["Requested by", "14%"], ["", "8%"]], rows, "Nothing in the queue.", { id: "queue" }),
     h("p", { class: "note" }, "Tracks waiting for an uploader or for your review don't hold up other downloads. Refreshes every 5 seconds."),
   ];
 }
@@ -208,29 +283,25 @@ async function pageQueue() {
 const HISTORY_FILTERS = [["", "Everything"], ["fetched", "Fetched"], ["in_library", "Already in the library"], ["missed", "Not found or failed"], ["blocked", "Blocked"]];
 let historyFilter = "";
 async function pageHistory() {
-  const box = h("tbody");
+  const box = table([["When", "10%", { first: "desc" }], ["Track", "28%", ARTIST], ["Result", "32%"], ["Source", "16%"], ["Requested by", "14%"]], [], "Nothing here yet.", { id: "history" });
   const more = h("button", { class: "btn" }, "Load more");
   let before = null;
   const keep = (t) => !historyFilter || t.state === historyFilter || (historyFilter === "missed" && ["not_found", "failed", "expired"].includes(t.state));
   async function load() {
     const { tracks } = await api(`/api/v1/history?limit=100${before ? `&before=${encodeURIComponent(before)}` : ""}`);
-    box.querySelector(".empty")?.closest("tr").remove();
-    for (const t of tracks.filter(keep)) {
-      box.append(h("tr", {}, h("td", {}, h("span", { class: "dim" }, clock(t.updated))), h("td", {}, trackCell(t)), h("td", {}, stateCell(t)), h("td", {}, sourceCell(t)), h("td", {}, whoCell(t))));
-    }
+    box.addRows(tracks.filter(keep).map((t) => h("tr", {}, sortable(h("td", {}, h("span", { class: "dim" }, clock(t.updated))), t.updated), trackTd(t),
+      h("td", {}, stateCell(t)), h("td", {}, sourceCell(t)), h("td", {}, whoCell(t)))));
     if (tracks.length) before = tracks[tracks.length - 1].cursor;
     more.disabled = tracks.length < 100;
-    if (!box.children.length) box.append(h("tr", {}, h("td", { class: "empty", colspan: 5 }, "Nothing here yet.")));
   }
   more.addEventListener("click", () => load().catch((e) => toast(e.message, true)));
   await load();
   const filter = h("select", { class: "btn", "aria-label": "Show", onchange: (e) => { historyFilter = e.target.value; render(); } },
     HISTORY_FILTERS.map(([v, label]) => h("option", { value: v, selected: v === historyFilter }, `Show: ${label}`)));
-  const cols = [["When", "10%"], ["Track", "28%"], ["Result", "32%"], ["Source", "16%"], ["Requested by", "14%"]];
   return [
     head("History", "Every finished track, newest first", filter),
-    h("div", { class: "box" }, h("table", { class: "t" }, h("thead", {}, h("tr", {}, cols.map(([c, w]) => h("th", { scope: "col", width: w }, c)))), box)),
-    h("div", {}, more),
+    box,
+    h("div", { class: "under" }, more, h("span", { class: "note" }, "Sorting covers the tracks loaded so far.")),
   ];
 }
 
@@ -245,15 +316,15 @@ async function pageStatus() {
   const tone = { ok: ["OK", "ok"], warn: ["Warning", "warn"], error: ["Not answering", "bad"], off: ["Off", "off"] };
   const health = s.health.map((c) => h("tr", {}, h("th", { scope: "row" }, c.name),
     h("td", {}, h("span", { class: `state dot ${(tone[c.state] || tone.off)[1]}` }, (tone[c.state] || tone.off)[0])), h("td", {}, h("span", { class: "dim" }, c.detail))));
-  const tasks = s.tasks.map((t) => h("tr", {}, h("th", { scope: "row" }, t.title), h("td", {}, span(t.every_s)), h("td", {}, t.running ? "running now" : clock(t.last)),
-    h("td", {}, t.enabled ? clock(t.next) : "off"), h("td", {}, h("button", { class: "btn small", disabled: !t.enabled || t.running, onclick: () => runTask(t.name) }, "Run now"))));
+  const tasks = s.tasks.map((t) => h("tr", {}, h("th", { scope: "row" }, t.title), sortable(h("td", {}, span(t.every_s)), t.every_s), sortable(h("td", {}, t.running ? "running now" : clock(t.last)), t.last),
+    sortable(h("td", {}, t.enabled ? clock(t.next) : "off"), t.enabled ? t.next : null), h("td", {}, h("button", { class: "btn small", disabled: !t.enabled || t.running, onclick: () => runTask(t.name) }, "Run now"))));
   const a = s.about;
   return [
     head("Status", null, h("button", { class: "btn", onclick: render }, "Check again")),
     h("h2", {}, "Health"),
-    table([["Service", "18%"], ["State", "14%"], ["Details", "68%"]], health, ""),
+    table([["Service", "18%"], ["State", "14%"], ["Details", "68%"]], health, "", { id: "health" }),
     h("h2", {}, "Background tasks"),
-    table([["Task", "34%"], ["Every", "14%"], ["Last run", "18%"], ["Next run", "18%"], ["", "16%"]], tasks, ""),
+    table([["Task", "34%"], ["Every", "14%"], ["Last run", "18%", { first: "desc" }], ["Next run", "18%"], ["", "16%"]], tasks, "", { id: "tasks" }),
     h("h2", {}, "About"),
     h("div", { class: "strip" },
       h("span", {}, h("span", { class: "k" }, "Version"), a.version),
@@ -365,20 +436,17 @@ async function pageAlbums() {
     if (r.state === "imported") buttons.push(h("a", { href: "#/library/cleanup" }, "Loose copy: in Cleanup"));
     return h("tr", {},
       h("td", { class: "pick" }, h("input", { type: "checkbox", value: r.id, "aria-label": `Select ${r.title}`, disabled: r.state !== "approved" && !APPROVABLE.includes(r.state) })),
-      h("td", {}, albumCell(r)),
+      sortable(h("td", {}, albumCell(r)), r.title, byArtist(r.artist)),
       h("td", {}, (r.requested_by || []).join(", ")),
       h("td", {}, h("div", { class: "two" }, (r.tracks || []).map((t) => h("span", {}, t.title)))),
-      h("td", {}, h("div", { class: "two" }, h("span", { class: `state ${tone}` }, label), r.size ? h("span", { class: "sub" }, gb(r.size)) : null, r.note ? h("span", { class: "sub" }, r.note) : null)),
+      sortable(h("td", {}, h("div", { class: "two" }, h("span", { class: `state ${tone}` }, label), r.size ? h("span", { class: "sub" }, gb(r.size)) : null, r.note ? h("span", { class: "sub" }, r.note) : null)), label, { size: r.size || null }),
       h("td", {}, h("div", { class: "rowbtns" }, buttons)));
   });
-  const tbl = h("table", { class: "t" });
-  tbl.append(
-    h("thead", {}, h("tr", {}, h("th", { class: "pick", scope: "col" }, checkAll(tbl)), ["Album", "Wanted by", "For the track", "State", "Actions"].map((c, i) => h("th", { scope: "col", width: ["38%", "10%", "18%", "18%", "16%"][i] }, c)))),
-    h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { class: "empty", colspan: 6 }, albumFilter ? "No open album requests." : "No album requests yet."))));
+  const box = table([["Album", "38%", ARTIST], ["Wanted by", "10%"], ["For the track", "18%"], ["State", "18%", { also: [["Size", "size", "desc"]] }], ["Actions", "16%", { sort: false }]], rows,
+    albumFilter ? "No open album requests." : "No album requests yet.", { id: "albums", pick: true });
   const filter = h("select", { class: "btn", "aria-label": "Show", onchange: (e) => { albumFilter = e.target.value; render(); } },
     [[OPEN_ALBUMS, "Open"], ["held", "Held"], ["searching,adding", "In Lidarr"], ["imported,owned", "Done"], ["rejected,merged,not_found,failed", "Closed"], ["", "Everything"]]
       .map(([v, l]) => h("option", { value: v, selected: v === albumFilter }, `Show: ${l}`)));
-  const box = h("div", { class: "box" }, tbl);
   return [
     head("Albums", "Album upgrades waiting at the tracker gate",
       h("button", { class: "btn", onclick: render }, "Refresh"),
@@ -410,10 +478,10 @@ function reviewCard(t) {
     const lenMark = c.length_matches === true ? h("span", { class: "ok-mark", title: "length matches" }, " ✓") : c.length_matches === false ? h("span", { class: "bad-mark", title: "length differs" }, " ✗") : null;
     const slot = c.free_slot ? "free slot" : `queue ${c.queue ?? "?"}`;
     return h("tr", {},
-      h("td", {}, i === 0 ? h("span", { class: "state ok" }, "Best") : String(i + 1)),
+      sortable(h("td", {}, i === 0 ? h("span", { class: "state ok" }, "Best") : String(i + 1)), i),
       h("td", {}, h("div", { class: "two" }, h("span", { class: "file" }, parts.pop()), h("span", { class: "sub file" }, parts.slice(-2).join(" / ")))),
       h("td", {}, c.format),
-      h("td", {}, mmss(c.length), lenMark),
+      sortable(h("td", {}, mmss(c.length), lenMark), c.length),
       h("td", {}, h("div", { class: "two" }, h("span", {}, c.user), h("span", { class: "sub" }, `${slot}${c.speed ? ` · ${(c.speed / 1e6).toFixed(1)} MB/s` : ""}`))),
       h("td", {}, h("button", { class: i === 0 ? "btn small primary" : "btn small", onclick: () => answer(t, { action: "pick", candidate: c.candidate }, "Fetching that file") }, "Fetch this")));
   });
@@ -431,9 +499,7 @@ function reviewCard(t) {
     h("div", { class: "cb" },
       rv.note ? h("p", { class: "note" }, rv.note) : null,
       h("p", { class: "note" }, "Recording: ", h("span", { class: "dim" }, recLine)),
-      cands.length ? h("div", { class: "box" }, h("table", { class: "t" },
-        h("thead", {}, h("tr", {}, [["#", "6%"], ["File", "44%"], ["Format", "10%"], ["Length", "9%"], ["Uploader", "19%"], ["", "12%"]].map(([c, w]) => h("th", { scope: "col", width: w }, c)))),
-        h("tbody", {}, cands))) : h("p", { class: "note" }, "No files left to offer: try another recording, or cancel."),
+      cands.length ? table([["#", "6%"], ["File", "44%"], ["Format", "10%"], ["Length", "9%"], ["Uploader", "19%"], ["", "12%"]], cands, "", { id: "review" }) : h("p", { class: "note" }, "No files left to offer: try another recording, or cancel."),
       others.length ? h("details", { class: "more" }, h("summary", {}, `Other recordings on MusicBrainz (${others.length})`),
         h("div", { class: "recs" }, others.map((a) => h("div", { class: "r" },
           h("span", {}, `${a.artist} - ${a.title}`), h("span", { class: "dim" }, [a.album, a.disambiguation, a.date, a.length ? mmss(a.length) : ""].filter(Boolean).join(" · ")),
@@ -453,11 +519,8 @@ async function pageReview() {
 function why(t) {
   return h("div", { class: "two" }, Object.entries(t.verdicts || {}).map(([u, v]) => h("span", {}, `${u}: ${v.rule || v.verdict}`)));
 }
-function cleanupTable(cols, rows, empty) {
-  const tbl = h("table", { class: "t" });
-  tbl.append(h("thead", {}, h("tr", {}, h("th", { class: "pick", scope: "col" }, rows.some((r) => r.dataset.pick) ? checkAll(tbl) : null), cols.map(([c, w]) => h("th", { scope: "col", width: w }, c)))),
-    h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { class: "empty", colspan: cols.length + 1 }, empty))));
-  return h("div", { class: "box" }, tbl);
+function cleanupTable(id, cols, rows, empty) {
+  return table(cols, rows, empty, { id: `cleanup-${id}`, pick: rows.some((r) => r.dataset.pick) ? true : "none" });
 }
 function pickCell(t, can = true) {
   return h("td", { class: "pick" }, can ? h("input", { type: "checkbox", value: t.id, "aria-label": `Select ${t.title}` }) : null);
@@ -466,7 +529,8 @@ function nameCell(t) {
   return h("div", { class: "two" }, h("span", { class: "main" }, t.title), h("span", { class: "sub" }, t.artist));
 }
 function row(t, can, ...cells) {
-  const r = h("tr", {}, pickCell(t, can), ...cells.map((c) => h("td", {}, c)));
+  // the first cell is always the track's name
+  const r = h("tr", {}, pickCell(t, can), ...cells.map((c, i) => (i ? h("td", {}, c) : sortable(h("td", {}, c), t.title, byArtist(t.artist)))));
   if (can) r.dataset.pick = "1";
   return r;
 }
@@ -508,24 +572,24 @@ async function pageCleanup() {
   const sup = r.superseded || [];
   body.append(
     h("h2", {}, "To purge"),
-    cleanupTable([["Track", "34%"], ["Why", "40%"], ["Then", "26%"]],
+    cleanupTable("purge", [["Track", "34%", ARTIST], ["Why", "40%"], ["Then", "26%"]],
       r.purge.map((t) => row(t, Boolean(t.path), nameCell(t), why(t), t.decision?.blocked_for?.length ? `Blocked for ${t.decision.blocked_for.join(", ")}` : h("span", { class: "dim" }, "Can be fetched again"))),
       "Nothing the policy would remove."),
   );
   if (sup.length) {
     body.append(h("h2", {}, "Superseded by an album upgrade"),
-      cleanupTable([["Loose copy", "40%"], ["Now on", "60%"]], sup.map((t) => row(t, true, nameCell(t), `${t.album} (album copy); playlists move to it`)), ""));
+      cleanupTable("superseded", [["Loose copy", "40%", ARTIST], ["Now on", "60%"]], sup.map((t) => row(t, true, nameCell(t), `${t.album} (album copy); playlists move to it`)), ""));
   }
   if (dups.length) {
     body.append(h("h2", {}, "Duplicate copies"),
-      cleanupTable([["Track", "34%"], ["Copy that goes", "40%"], ["Copy that stays", "26%"]],
+      cleanupTable("duplicates", [["Track", "34%", ARTIST], ["Copy that goes", "40%"], ["Copy that stays", "26%"]],
         dups.map((t) => row(t, t.duplicate === "removable", nameCell(t),
           h("div", { class: "two" }, h("span", { class: "file" }, t.path.split("/").pop()), h("span", { class: "sub" }, t.duplicate === "removable" ? t.why : `Check by hand: ${t.why}`)),
           h("span", { class: "file dim" }, (t.keep || "").split("/").pop()))), ""));
   }
   if (r.upgrade.length) {
     body.append(h("h2", {}, "Worth the whole album"),
-      cleanupTable([["Track", "34%"], ["Why", "34%"], ["Album request", "32%"]],
+      cleanupTable("upgrade", [["Track", "34%", ARTIST], ["Why", "34%"], ["Album request", "32%"]],
         r.upgrade.map((t) => row(t, false, nameCell(t), why(t),
           t.album?.id ? h("a", { href: "#/wanted/albums" }, `${t.album.title} (${(ALBUM_STATES[t.album.state] || [t.album.state])[0].toLowerCase()})`)
             : t.path && !t.mbid ? h("div", { class: "two" }, h("span", { class: "sub" }, "Not identified on MusicBrainz"), h("button", { class: "btn small outline", onclick: () => findOnMusicBrainz(t, render) }, "Find on MusicBrainz"))
@@ -533,7 +597,7 @@ async function pageCleanup() {
   }
   if (r.unjudged.length) {
     body.append(h("details", { class: "more" }, h("summary", {}, `${r.unjudged.length} track${r.unjudged.length === 1 ? "" : "s"} couldn't be judged`),
-      cleanupTable([["Track", "40%"], ["Why", "60%"]], r.unjudged.slice(0, 200).map((t) => row(t, false, nameCell(t), t.why)), "")));
+      cleanupTable("unjudged", [["Track", "40%", ARTIST], ["Why", "60%"]], r.unjudged.slice(0, 200).map((t) => row(t, false, nameCell(t), t.why)), "")));
   }
   return [
     head("Cleanup", "Loose tracks the policy would remove. Nothing goes until you say.", ...tools),
@@ -597,21 +661,27 @@ function signalCell(t) {
   return h("div", { class: "two" }, entries.map(([u, s]) => h("span", { class: "sub" },
     `${u}: ${s.plays} play${s.plays === 1 ? "" : "s"}${s.rating ? ` · ${"★".repeat(s.rating)}` : ""}${s.starred ? " · starred" : ""}`)));
 }
+// Plays are added up over the users; for ratings the best one counts.
+function total(t, what) {
+  const all = Object.values(t.signals || {}).map((s) => s[what] || 0);
+  if (!all.length) return null;
+  return what === "rating" ? Math.max(...all) || null : all.reduce((n, x) => n + x, 0);
+}
 async function pageLoose() {
   const { tracks } = await api("/api/v1/library/loose/tracks");
   const words = looseText.toLowerCase();
   const shown = tracks.filter((t) => (!looseFilter || (looseFilter === "unidentified" ? !t.mbid : t.status === looseFilter))
     && (!words || `${t.title} ${t.artist}`.toLowerCase().includes(words)));
   shown.sort((a, b) => (b.added || 0) - (a.added || 0) || a.artist.localeCompare(b.artist));
-  const rows = shown.slice(0, 500).map((t) => {
+  const rows = shown.map((t) => {
     const [label, tone] = LOOSE_STATUS[t.status] || [t.status, "off"];
     return h("tr", {},
-      h("td", {}, nameCell(t)),
+      sortable(h("td", {}, nameCell(t)), t.title, byArtist(t.artist)),
       h("td", {}, t.mbid ? h("span", { class: "dim", title: t.mbid }, "Identified")
         : h("button", { class: "btn small outline", onclick: () => findOnMusicBrainz(t, render) }, "Find on MusicBrainz")),
-      h("td", {}, signalCell(t)),
+      sortable(h("td", {}, signalCell(t)), total(t, "plays"), { rating: total(t, "rating") }),
       h("td", {}, h("span", { class: `state ${tone}` }, label)),
-      h("td", {}, h("span", { class: "dim" }, t.added ? new Date(t.added * 1000).toLocaleDateString() : "—")));
+      sortable(h("td", {}, h("span", { class: "dim" }, t.added ? new Date(t.added * 1000).toLocaleDateString() : "—")), t.added));
   });
   const counts = {};
   for (const t of tracks) counts[t.status] = (counts[t.status] || 0) + 1;
@@ -623,7 +693,8 @@ async function pageLoose() {
   search.addEventListener("change", () => { looseText = search.value; render(); });
   return [
     head("Loose Tracks", "Single tracks fetched for playlists and bots", search, filter),
-    table([["Track", "30%"], ["MusicBrainz", "16%"], ["Signals", "26%"], ["Status", "14%"], ["Added", "14%"]], rows, "No loose tracks match."),
+    table([["Track", "30%", ARTIST], ["MusicBrainz", "16%"], ["Plays", "26%", { first: "desc", also: [["Rating", "rating", "desc"]] }], ["Status", "14%"], ["Added", "14%", { first: "desc" }]], rows,
+      "No loose tracks match.", { id: "loose", limit: 500 }),
     shown.length > 500 ? h("p", { class: "note" }, `Showing 500 of ${shown.length}: narrow it with the filter.`) : null,
     h("p", { class: "note" }, "Status is what the lifecycle policy makes of each track (Settings → Lifecycle). Tracks not on MusicBrainz can't become album requests until you find their recording."),
   ];
@@ -641,12 +712,12 @@ async function pageBlocks() {
     render();
   }
   const rows = blocks.map((b) => h("tr", {},
-    h("td", {}, h("div", { class: "two" }, h("span", { class: "main" }, b.title), h("span", { class: "sub" }, b.artist))),
-    h("td", {}, b.user), h("td", {}, b.rule || "—"), h("td", {}, h("span", { class: "dim" }, clock(b.at))),
+    sortable(h("td", {}, nameCell(b)), b.title, byArtist(b.artist)),
+    h("td", {}, b.user), h("td", {}, b.rule || "—"), sortable(h("td", {}, h("span", { class: "dim" }, clock(b.at))), b.at),
     h("td", {}, h("button", { class: "btn small", onclick: () => unblock(b) }, "Unblock"))));
   return [
     head("Blocks", "Songs a user never wants fetched again", h("button", { class: "btn", onclick: render }, "Refresh")),
-    table([["Track", "36%"], ["For", "14%"], ["Because", "24%"], ["Since", "14%"], ["", "12%"]], rows, "Nobody has blocked anything."),
+    table([["Track", "36%", ARTIST], ["For", "14%"], ["Because", "24%"], ["Since", "14%", { first: "desc" }], ["", "12%"]], rows, "Nobody has blocked anything.", { id: "blocks" }),
     h("p", { class: "note" }, "A block is per user: other users can still get the song. Bots leave a blocked song out of that user's playlists. Blocks come from the lifecycle rules (by default a 1-star rating) and lift when the rating changes."),
   ];
 }
@@ -973,12 +1044,12 @@ async function pageSecurity() {
       h("td", {}, scopeTag(k.scope)),
       h("td", {}, k.users ? k.users.join(", ") : "any"),
       h("td", {}, k.revoked ? h("span", { class: "state off" }, `revoked ${clock(k.revoked)}`) : h("span", { class: "state ok" }, `made ${clock(k.created)}`)),
-      h("td", {}, h("span", { class: "dim" }, k.last_used ? clock(k.last_used) : "never")),
+      sortable(h("td", {}, h("span", { class: "dim" }, k.last_used ? clock(k.last_used) : "never")), k.last_used),
       h("td", {}, k.revoked ? null : h("button", { class: "btn small danger", onclick: () => revoke(k) }, "Revoke")))),
   ];
   return [
     head("Security", "API keys: one per client", h("button", { class: "btn primary", onclick: () => newKeyDialog(users) }, "New key")),
-    table([["Key", "28%"], ["Scope", "10%"], ["Users", "16%"], ["State", "20%"], ["Last used", "14%"], ["", "12%"]], rows, ""),
+    table([["Key", "28%"], ["Scope", "10%"], ["Users", "16%"], ["State", "20%"], ["Last used", "14%", { first: "desc" }], ["", "12%"]], rows, "", { id: "keys" }),
     h("p", { class: "note" }, "Give each bot or app its own fetch key: its requests are recorded under the key's name, it can only answer its own requests, and you can revoke it alone. A key limited to some users must name one of them on every request. Keys are stored hashed: a lost key can't be shown again, only replaced."),
   ];
 }
