@@ -539,7 +539,7 @@ async function removeSelected(root) {
   const ids = picked(root);
   if (!ids.length) return toast("Tick some tracks first", true);
   const yes = await confirmDialog(`Remove ${ids.length} loose track${ids.length === 1 ? "" : "s"}?`,
-    "They leave the loose library and their files are deleted from disk. Superseded copies move playlist entries to the album copy first. This can't be undone.", "Remove", true);
+    "They leave the loose library and their files are deleted from disk. Superseded copies move their playlist entries, favourites and ratings to the album copy first. This can't be undone.", "Remove", true);
   if (!yes) return;
   try {
     const out = await api("/api/v1/lifecycle/cleanup", { method: "POST", body: { remove: ids } });
@@ -578,7 +578,7 @@ async function pageCleanup() {
   );
   if (sup.length) {
     body.append(h("h2", {}, "Superseded by an album upgrade"),
-      cleanupTable("superseded", [["Loose copy", "40%", ARTIST], ["Now on", "60%"]], sup.map((t) => row(t, true, nameCell(t), `${t.album} (album copy); playlists move to it`)), ""));
+      cleanupTable("superseded", [["Loose copy", "40%", ARTIST], ["Now on", "60%"]], sup.map((t) => row(t, true, nameCell(t), `${t.album} (album copy); playlists, favourites and ratings move to it`)), ""));
   }
   if (dups.length) {
     body.append(h("h2", {}, "Duplicate copies"),

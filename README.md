@@ -202,8 +202,8 @@ collected.
 
 Once the album is in Navidrome, the loose copy is superseded (`loose_after_upgrade`):
 `propose` (the default: listed in the cleanup report, removed by ID), `remove`
-(automatically) or `keep`. Removing it first re-points every user's own playlists
-to the album copy, in the same place.
+(automatically) or `keep`. Removing it first moves every user's favourite and rating
+to the album copy, and re-points their own playlists to it, in the same place.
 
 ```sh
 trawlerr albums                        # what's waiting at the gate, and the room left under the caps
