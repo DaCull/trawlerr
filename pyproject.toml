@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trawlerr"
-version = "0.16.2"
+version = "0.17.0"
 description = "Fetches individual tracks from Soulseek (via slskd) for bots and playlists"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

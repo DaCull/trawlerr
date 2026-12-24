@@ -1,13 +1,17 @@
 """The web UI: its files, signing in, sessions, and the pages' API endpoints."""
 
 import json
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
+import trawlerr
 from trawlerr.api import make_handler
 from trawlerr.app import App
 from trawlerr.auth import Auth
@@ -229,3 +233,20 @@ def test_album_decisions_from_the_page_name_who_decided(web):
     assert status == 200 and r["releasegroup"] == "rg-2" and r["state"] == "approved" and r["decided_by"] == "cullen"
     status, _, body = req(base, "/api/v1/albums/abc123", "POST", {"action": "approve", "option": 1}, headers=session)
     assert status == 409  # already switched
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_tables_sort_numbers_names_and_gaps():
+    source = (Path(trawlerr.__file__).parent / "web" / "app.js").read_text()
+    code = source[source.index("const collator") : source.index("// `id` names the table")]
+    code += """
+    const cell = (textContent, ...v) => (v.length ? sortable({ textContent }, ...v) : { textContent });
+    const row = (n, name, artist, plays) => ({ n, children: [cell(name, name, byArtist(artist)), cell(String(plays), plays), cell("same")] });
+    const rows = [row(1, "Track 10", "The Alphas", 3), row(2, "track 2", "Zed", null), row(3, "Éclair", "Betas", 20)];
+    const order = (...how) => sortRows(rows, ...how).map((r) => r.n).join("");
+    console.log(JSON.stringify([order(0, "", "asc"), order(0, "", "desc"), order(0, "artist", "asc"),
+      order(1, "", "asc"), order(1, "", "desc"), order(2, "", "desc")]));
+    """
+    out = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30, check=True)
+    # numbers inside names count as numbers, "The" is skipped, gaps go last both ways, ties keep their order
+    assert json.loads(out.stdout) == ["321", "123", "132", "132", "312", "123"]
