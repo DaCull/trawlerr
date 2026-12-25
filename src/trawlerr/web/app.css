@@ -19,7 +19,7 @@ button, input, select { font: inherit; color: inherit; }
 .app { min-height: 100vh; display: flex; flex-direction: column; }
 .top { height: 56px; background: var(--bar); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 16px; padding: 0 20px; }
 .brand { display: flex; align-items: center; gap: 10px; color: #fff; font-weight: 700; font-size: 18px; }
-.brand img { width: 26px; height: 26px; }
+.brand img { width: 36px; height: 36px; }
 .top .spacer { flex: 1; }
 .body { display: flex; flex-wrap: wrap; flex: 1; }
 .side { flex: 1 1 220px; max-width: 240px; background: var(--panel); border-right: 1px solid var(--line); padding: 16px 8px; display: flex; flex-direction: column; gap: 2px; }

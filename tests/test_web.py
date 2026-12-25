@@ -70,6 +70,7 @@ def test_the_page_and_its_files(web):
     )
     assert req(base, "/web/app.js")[1]["Content-Type"].startswith("text/javascript")
     assert req(base, "/web/app.css")[0] == 200 and req(base, "/web/logo.svg")[0] == 200
+    assert req(base, "/web/icon.svg")[0] == 200
     for nope in ("/web/../config.py", "/web/secrets.txt", "/anything"):
         assert req(base, nope)[0] == 404
     app.cfg.web.enabled = False

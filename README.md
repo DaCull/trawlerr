@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="src/trawlerr/web/logo.svg">
+  <img src="assets/logo-light.svg" alt="trawlerr's logo: a record in a fishing net" width="120">
+</picture>
+
 # trawlerr
 
 Fetches individual tracks from Soulseek for bots and playlists.

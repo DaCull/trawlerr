@@ -1,3 +1,3 @@
 """trawlerr: fetches individual tracks from Soulseek for bots and playlists."""
 
-__version__ = "0.17.1"
+__version__ = "0.17.2"
