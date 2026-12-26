@@ -23,10 +23,16 @@ search_timeout_s = 15
 search_interval_s = 5.0              # at least this long between searches
 
 [library]
-backend = "musefs"
-musefs_binary = "/usr/local/bin/musefs"
-loose_db = "/opt/appdata/musefs/loose.db"            # fetched tracks are registered here
-other_dbs = ["/opt/appdata/musefs/library.db"]       # also count as "already in the library" (read-only)
+# Where fetched songs go. "folder": ordinary tagged files in a folder of their own, which is
+# a library of its own in Navidrome (Settings > Libraries), next to your main one.
+backend = "folder"
+loose_dir = "/music/loose"           # must exist; trawlerr (UID 1000) writes here, Navidrome only reads
+# "musefs": for those who run musefs. The files stay in slskd's downloads, unchanged, and
+# their tags live in a musefs store.
+# backend = "musefs"
+# musefs_binary = "/usr/local/bin/musefs"
+# loose_db = "/opt/appdata/musefs/loose.db"          # fetched tracks are registered here
+# other_dbs = ["/opt/appdata/musefs/library.db"]     # also count as "already in the library" (read-only)
 
 [navidrome]
 url = "http://navidrome:4533"
@@ -51,7 +57,7 @@ queue_wait_max_s = 604800            # the longest a request may ask for (7 days
 
 [lifecycle]
 signals_every_s = 3600               # how often stars, ratings, plays and playlists are read from Navidrome
-loose_library = "Loose tracks"       # the Navidrome library over the loose store (the only one removed from)
+loose_library = "Loose tracks"       # the Navidrome library of fetched songs (the only one removed from)
 read_libraries = []                  # libraries signals are read from ([] = the judged ones)
 judge_libraries = ["Loose tracks"]   # libraries whose tracks are judged and reported
 playlist_active_days = 30            # a playlist with a play this recent protects its tracks

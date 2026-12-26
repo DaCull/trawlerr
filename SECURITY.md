@@ -28,7 +28,8 @@ releases (0.x): there are no backported fixes.
   publishing some outside connections can still look local: leave it off if the port
   can be reached from anywhere you don't trust.
 - **Files**: trawlerr only deletes files that are both registered in the loose library
-  and inside slskd's downloads folder.
+  and inside slskd's downloads folder
+  (musefs), or carrying trawlerr's mark and inside `loose_dir` (folder).
 - **Keys**: they're left out of errors, logs and the API, and never follow a redirect
   to another server.
 - **Known and accepted**: Navidrome's API takes its key in the address, so Navidrome's

@@ -57,6 +57,17 @@ class Navidrome:
                 return s["id"]
         return None
 
+    def search(self, words, count=50):
+        """Songs that fit these words, as Navidrome has them."""
+        data = self._call("search3", query=words, songCount=count, artistCount=0, albumCount=0)
+        return data.get("searchResult3", {}).get("song", []) or []
+
+    def release_types(self, album_id):
+        """What an album is: ["Album", "Live"], say."""
+        if not album_id:
+            return []
+        return self._call("getAlbum", id=album_id).get("album", {}).get("releaseTypes") or []
+
     # -- one user's view ----------------------------------------------------------
     def username(self):
         return self._call("tokenInfo").get("tokenInfo", {}).get("username", "")

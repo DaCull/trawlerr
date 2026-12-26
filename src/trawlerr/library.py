@@ -1,5 +1,8 @@
 """Library backends: is a recording already owned, and register a fetched file.
 
+A backend has find, loose_tracks, owned_at, register, set_mbid and unregister. There are
+two: musefs, here, and a plain folder (folder.py).
+
 The musefs backend reads the musefs stores directly (read-only) for the check,
 and registers new files in the loose store through musefs's own scanner and the
 external-writer contract: the audio file itself is never touched."""
@@ -186,7 +189,8 @@ class MusefsLibrary:
 
     # -- registering a fetched file ----------------------------------------
     def register(self, path, tags):
-        """Add `path` to the loose store and give it these tags (store only).
+        """Add `path` to the loose store and give it these tags (store only); returns
+        where the file is, which is where it was.
 
         `tags` is a list of (key, value) pairs, or a function that gets the file's
         own tags ({lower-case key: [values]}) and returns the pairs to write."""
@@ -226,7 +230,7 @@ class MusefsLibrary:
             if tags:
                 store.merge_tags(conn, tid, list(tags), [])
             conn.commit()
-            return tid
+            return path
         finally:
             conn.close()
 
@@ -283,4 +287,8 @@ class MusefsLibrary:
 def make_library(cfg):
     if cfg.backend == "musefs":
         return MusefsLibrary(cfg)
+    if cfg.backend == "folder":
+        from .folder import FolderLibrary
+
+        return FolderLibrary(cfg)
     raise ValueError(f"unknown library backend {cfg.backend!r}")

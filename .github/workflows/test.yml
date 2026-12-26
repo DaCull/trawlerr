@@ -14,6 +14,8 @@ jobs:
     env:
       MUSEFS_VERSION: 1.3.1-dacull.1
       MUSEFS_SHA256: 3c97d3e52a62e2774d3a8a8ef56880c4e2515e219288650d16cb9d3719916ed9
+      NAVIDROME_VERSION: 0.65.0
+      NAVIDROME_SHA256: 27a0509daa301c42a8e2b72acbec5152ac549b53f34f882eb48354c68ee7a3e8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,7 +30,13 @@ jobs:
           echo "$MUSEFS_SHA256  $file" | sha256sum -c - && mkdir m && tar -xzf "$file" -C m
           install -m 0755 "$(find m -type f -name musefs | head -1)" "$RUNNER_TEMP/musefs"
           echo "MUSEFS_BIN=$RUNNER_TEMP/musefs" >> "$GITHUB_ENV"
-      - run: pip install -e ".[musefs,dev]"
+      - name: Navidrome (for the folder library's test)
+        run: |
+          cd "$RUNNER_TEMP" && file="navidrome_${NAVIDROME_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/navidrome/navidrome/releases/download/v${NAVIDROME_VERSION}/$file"
+          echo "$NAVIDROME_SHA256  $file" | sha256sum -c - && mkdir n && tar -xzf "$file" -C n
+          echo "NAVIDROME_BIN=$RUNNER_TEMP/n/navidrome" >> "$GITHUB_ENV"
+      - run: pip install -e ".[musefs,folder,dev]"
       - run: ruff check src tests
       - run: ruff format --check src tests
       - run: mypy

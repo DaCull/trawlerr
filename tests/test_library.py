@@ -121,7 +121,7 @@ def test_register_waits_out_a_locked_store(tmp_path, monkeypatch):
 
     monkeypatch.setattr(l, "_register", flaky)
     monkeypatch.setattr(library.time, "sleep", slept.append)
-    assert l.register("/dl/x.flac", []) == 7
+    assert l.register("/dl/x.flac", []) == "/dl/x.flac"
     assert len(calls) == 3 and slept == [5, 10]
 
     def broken(*a):

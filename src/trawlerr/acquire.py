@@ -416,8 +416,8 @@ class Acquirer:
 
         try:
             with self._timed(timings, "register"):
-                self.library.register(path, tags_for)
-        except RuntimeError as e:  # musefs couldn't read it: a broken or fake file
+                path = self.library.register(path, tags_for) or path  # where the library keeps it
+        except RuntimeError as e:  # it couldn't be read: a broken or fake file
             log.warning("unusable download from %s: %s", cand.username, e)
             self._discard(path)
             return None

@@ -17,9 +17,9 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.17, personal use. Library backend: [musefs](https://github.com/DaCull/musefs)
-(audio files are never modified; tags live in the musefs store). Media server:
-Navidrome.
+Status: v0.18, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
+or stay untouched behind [musefs](https://github.com/DaCull/musefs): see
+[Where the songs go](#where-the-songs-go).
 
 **Keep trawlerr on a private network.** It speaks plain HTTP, and its admin key and
 sign-in can delete files and send albums to a tracker account (see SECURITY.md).
@@ -62,6 +62,32 @@ fine. For security problems, see [SECURITY.md](SECURITY.md).
   or by artist and full title): a live version is not the studio track. Tracks
   from releases tagged as live don't count for a studio request, and loose
   tracks MusicBrainz marks as another version get it in their title ("Song (Live)").
+
+## Where the songs go
+
+Fetched songs are kept apart from your own music, in a library of their own ("Loose
+tracks"), so they can be tried, judged and cleaned up without touching it. Two ways:
+
+**A folder** (`[library] backend = "folder"`), for most people. Each download is copied to
+`loose_dir` as `Artist/Album/Title.flac`, with its MusicBrainz tags written into that copy,
+and then removed from slskd's downloads. To set it up:
+
+1. Make a folder for it, outside your main music folder and slskd's downloads, writable
+   by UID 1000.
+2. Mount it in trawlerr's container (writable) and in Navidrome's (read-only is enough), and
+   put trawlerr's path for it in `loose_dir`.
+3. In Navidrome, add it as a second library called "Loose tracks" (Settings > Libraries), and
+   let each user see it.
+
+trawlerr marks its files with a tag (`FETCHEDBY=trawlerr`) and only ever judges or deletes
+files with that mark; take the tag out of one to keep it for good. Your main library is never
+read or changed: Navidrome is asked what's in it, so the user of `[navidrome] api_key` must be
+able to see all of it.
+
+**musefs** (`backend = "musefs"`), if you run it: the downloaded file stays where it is and is
+never changed, and its tags live in a musefs store. It needs FUSE and an x86-64 machine.
+
+There's no way yet to move songs from one to the other.
 
 ## Exact versions: MusicBrainz IDs and review
 
@@ -161,7 +187,7 @@ removal; otherwise they're listed for you to sort out by hand.
 
 **Acting**: nothing is removed until you name tracks from the report by ID, and
 only tracks it currently proposes purging; removing takes the track out of the
-loose store, deletes the file, rescans Navidrome and is logged.
+loose library, deletes the file, rescans Navidrome and is logged.
 
 **Blocks** are per user. A request or library check that names a `user` (reckonerr
 sends its user) skips tracks that user has blocked: matched by MusicBrainz ID, or
@@ -380,15 +406,16 @@ UI shows times in the browser's own time zone.
 ## Development
 
 ```sh
-pip install -e ".[musefs,test]"
-pytest            # unit and end-to-end tests (fake slskd and Navidrome; real musefs if available)
+pip install -e ".[musefs,folder,test]"
+pytest            # unit and end-to-end tests (fake slskd; real musefs and Navidrome if available)
 ruff check src tests
 mypy                # the typed modules listed in pyproject.toml
 ```
 
 The end-to-end test uses a real `musefs` binary (`MUSEFS_BIN`, or a musefs
 checkout in `MUSEFS_REPO`) and `ffmpeg` to make test audio; it is skipped
-without them.
+without them. The folder library is tested with a real Navidrome if `NAVIDROME_BIN` names
+its program.
 
 ## License
 

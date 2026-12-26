@@ -27,6 +27,8 @@ class App:
         if library is None:
             self.library.downloads_dir = cfg.slskd.downloads_dir
         self.navidrome = navidrome or Navidrome(cfg.navidrome)
+        if hasattr(self.library, "navidrome"):  # the folder library asks it what else there is
+            self.library.navidrome = self.navidrome
         self.acquirer = Acquirer(cfg, self.mb, self.slskd, self.library, self.navidrome, **acquirer_kw)
         self.remembered = self.acquirer.remembered = Remembered(cfg.server.database)
         self.jobs = Jobs(

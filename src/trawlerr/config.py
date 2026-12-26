@@ -28,10 +28,12 @@ class Slskd:
 
 @dataclass
 class Library:
-    backend: str = "musefs"
+    backend: str = "musefs"  # or "folder"
+    loose_dir: str = ""  # folder: where fetched songs go, a library of its own in Navidrome
+    # musefs: its binary, and the store fetched songs are registered in
     musefs_binary: str = "/usr/local/bin/musefs"
     loose_db: str = "/opt/appdata/musefs/loose.db"
-    # Other stores that count as "already in the library" (read-only).
+    # musefs: other stores that count as "already in the library" (read-only).
     other_dbs: list = field(default_factory=lambda: ["/opt/appdata/musefs/library.db"])
 
 
@@ -222,6 +224,8 @@ def validate(cfg: "Config") -> None:
         if verdict not in DEFAULT_COMBINE or how not in COMBINE:
             raise ValueError(f"lifecycle.combine: {verdict} = {how!r}? (upgrade/keep/purge = any/all/never)")
     lc.combine = {**DEFAULT_COMBINE, **lc.combine}
+    if cfg.library.backend not in ("folder", "musefs"):
+        raise ValueError(f"library.backend = {cfg.library.backend!r}? (folder / musefs)")
     g = cfg.gate
     if g.hold not in ("all", "others", "none"):
         raise ValueError(f"gate.hold = {g.hold!r}? (all / others / none)")
@@ -267,7 +271,16 @@ def problems(cfg):
         out.append("server.fetch_api_key must be 16+ characters (or empty)")
     if cfg.server.fetch_api_key and cfg.server.fetch_api_key == cfg.server.api_key:
         out.append("server.fetch_api_key must differ from server.api_key")
-    if not cfg.slskd.api_key:
+    if cfg.library.backend == "folder":
+        folder, downloads = cfg.library.loose_dir, os.path.realpath(cfg.slskd.downloads_dir)
+        if not folder:
+            out.append("library.loose_dir must be set (the folder fetched songs go to)")
+        elif not os.path.isdir(folder):
+            out.append(f"library.loose_dir: there's no folder {folder} (is it mounted in the container?)")
+        elif not os.access(folder, os.W_OK | os.X_OK):
+            out.append(f"library.loose_dir: trawlerr (user {os.getuid()}) can't write to {folder}")
+        elif os.path.commonpath([os.path.realpath(folder), downloads]) in (os.path.realpath(folder), downloads):
+            out.append("library.loose_dir and slskd.downloads_dir must be separate folders")
         out.append("slskd.api_key must be set")
     if not cfg.navidrome.api_key:
         out.append("navidrome.api_key must be set")

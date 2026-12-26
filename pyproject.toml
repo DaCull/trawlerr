@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trawlerr"
-version = "0.17.2"
+version = "0.18.0"
 description = "Fetches individual tracks from Soulseek (via slskd) for bots and playlists"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -16,6 +16,8 @@ dependencies = []
 # The musefs library backend (registering fetched files in a musefs store), pinned to
 # the commit of the fork/v1.3.1-dacull.1 tag (a tag could be moved; a commit can't).
 musefs = ["python-musefs @ git+https://github.com/DaCull/musefs@e0cc6c26f111d4c079dab592a3e9aae7e5c7661d#subdirectory=contrib/python-musefs"]
+# The folder library backend (tagging the files).
+folder = ["mutagen>=1.47"]
 test = ["pytest>=8"]
 dev = ["pytest>=8", "ruff", "mypy"]
 
