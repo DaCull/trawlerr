@@ -52,6 +52,7 @@ def start(handler_cls):
 
 def fake_slskd(downloads, responses_for):
     state = {"transfers": {}, "cancelled": [], "enqueued": [], "polls": {}}
+    lock = threading.Lock()
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -95,18 +96,19 @@ def fake_slskd(downloads, responses_for):
             m = re.fullmatch(r"/api/v0/transfers/downloads/(.+)", self.path)
             user = urllib.request.unquote(m.group(1))
             files = []
-            for (u, fn), t in state["transfers"].items():
-                if u != user:
-                    continue
-                n = state["polls"][(u, fn)] = state["polls"].get((u, fn), 0) + 1
-                if user == "good-user":
-                    if n == 2:
-                        t.update(state="InProgress", bytesTransferred=10)
-                    elif n >= 3 and t["state"] != "Completed, Succeeded":
-                        parts = fn.split("\\")
-                        make_flac(os.path.join(downloads, parts[-2], parts[-1]))
-                        t["state"] = "Completed, Succeeded"
-                files.append(t)
+            with lock:  # two polls at once mustn't deliver a file twice
+                for (u, fn), t in state["transfers"].items():
+                    if u != user:
+                        continue
+                    n = state["polls"][(u, fn)] = state["polls"].get((u, fn), 0) + 1
+                    if user == "good-user":
+                        if n == 2:
+                            t.update(state="InProgress", bytesTransferred=10)
+                        elif n >= 3 and t["state"] != "Completed, Succeeded":
+                            parts = fn.split("\\")
+                            make_flac(os.path.join(downloads, parts[-2], parts[-1]))
+                            t["state"] = "Completed, Succeeded"
+                    files.append(t)
             return self._json(200, {"username": user, "directories": [{"directory": "x", "files": files}]})
 
         def do_DELETE(self):

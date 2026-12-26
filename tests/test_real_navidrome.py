@@ -151,7 +151,8 @@ def test_from_soulseek_to_an_album(world):
     single, drop = fetch(base, "Maple Leaf Rag", "Rag to Drop")
     assert (single["state"], drop["state"]) == ("fetched", "fetched"), (single, drop)
     song = single["navidrome_id"]
-    assert song and os.listdir(downloads) == []
+    assert song and [f for _, _, files in os.walk(downloads) for f in files] == []
+    assert os.listdir(downloads) == []
     path = f"{nav.loose}/Scott Joplin/Classic Rags, Vol. 1 & 2/Maple Leaf Rag.flac"
     assert os.path.exists(path)
     assert fetch(base, "Maple Leaf Rag")[0]["state"] == "in_library"
