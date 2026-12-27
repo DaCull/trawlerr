@@ -11,6 +11,7 @@ from . import __version__, overrides, status, web
 from .jobs import Conflict
 from .keys import may_act_for
 from .lifecycle import track_id
+from .report import build, tried
 
 log = logging.getLogger("trawlerr")
 
@@ -102,6 +103,10 @@ def make_handler(app):
                     return self._send(
                         200, {"health": status.health(app), "tasks": status.tasks(app), "about": status.about(app)}
                     )
+                if method == "GET" and path == "/api/v1/system/report":
+                    return self._send(200, {"text": build(app)})
+                if method == "GET" and path == "/api/v1/system/tried":
+                    return self._send(200, tried(app))
                 m = re.fullmatch(r"/api/v1/system/tasks/([a-z]+)", path)
                 if method == "POST" and m:
                     if not status.run_task(app, m.group(1)):

@@ -8,6 +8,7 @@ upload speed can outweigh one quality step."""
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from .util import bare_title, norm, split_artists
@@ -155,6 +156,12 @@ def is_live_path(filename, known=()):
 
 
 def is_match(rec_title, rec_artist, filename, albums=()):
+    return not mismatch(rec_title, rec_artist, filename, albums)
+
+
+def mismatch(rec_title, rec_artist, filename, albums=()):
+    """Why a file isn't the recording: "song" (another one), "version" (another version of
+    it), or "" if it is."""
     path = " " + norm(filename.replace("\\", "/")) + " "
     base = filename.replace("\\", "/").rsplit("/", 1)[-1]
     base = base.rsplit(".", 1)[0]
@@ -163,30 +170,30 @@ def is_match(rec_title, rec_artist, filename, albums=()):
     # not just in an album name earlier on, or in "Full Main Theme (Undertow)"
     named = " " + bare_title(title_segment(base)) + " "
     if not want or not all(f" {w} " in named for w in want.split()):
-        return False
+        return "song"
     names = name_list(rec_artist)
     if names and not any(f" {n} " in path for n in names):
-        return False
+        return "song"
     asked = set(norm(rec_title).split())
     extra = set(norm(base).split()) - asked
     if extra & VARIANT_WORDS:
-        return False
+        return "version"
     # "... Mix" is someone's remix, except "Original Mix" / "Album Mix" (dance music's
     # name for the original version)
     if "mix" in extra and not extra & {"original", "album"}:
-        return False
+        return "version"
     known = [rec_title, *names, *albums]
     if asked & LIVE_WORDS:  # a live version was asked for: the path has to say so
-        return is_live_path(filename, [*names, *albums, bare_title(rec_title)])
+        return "" if is_live_path(filename, [*names, *albums, bare_title(rec_title)]) else "version"
     wanted = asked & VARIANT_WORDS  # likewise a remix, an alternate take ...
     if wanted and not wanted <= set(path.split()):
-        return False
+        return "version"
     if is_live_path(filename, known):
-        return False
+        return "version"
     words_ = set(path.split())
     for phrase in known:
         words_ -= set(norm(phrase).split())
-    return not (words_ & OTHER_VERSION_WORDS)
+    return "version" if words_ & OTHER_VERSION_WORDS else ""
 
 
 def availability(free_slot, queue_length, upload_speed):
@@ -231,6 +238,34 @@ def candidates(responses, title, artist, length_s, tolerance_s=3.0, limit=8, alb
                 best_by_user[user] = c
     unconfirmed = bool(length_s)
     return sorted(best_by_user.values(), key=lambda c: (unconfirmed and c.length is None, -c.score))[:limit]
+
+
+def survey(responses, title, artist, length_s, tolerance_s=3.0, albums=(), rejected=frozenset()):
+    """What became of every file in some search results: {"files": all of them, "song": not
+    this song, "version", "format", "length", "locked", "rejected": the song, but not usable,
+    "lengths": {seconds: files} of those with another length}. Each file counts once, for the
+    first thing that's wrong with it."""
+    out, seen = Counter(), set()
+    lengths = Counter()
+    for resp in responses or []:
+        for f in resp.get("files") or []:
+            which = (resp.get("username"), f.get("filename", ""))
+            if which in seen:
+                continue
+            seen.add(which)
+            wrong = mismatch(title, artist, which[1], albums)
+            length = f.get("length")
+            if not wrong and which in rejected:
+                wrong = "rejected"
+            if not wrong and length_s and length is not None and abs(length - length_s) > tolerance_s:
+                wrong = "length"
+                lengths[round(length)] += 1
+            if not wrong and not file_format(f):
+                wrong = "format"
+            if not wrong and f.get("isLocked"):
+                wrong = "locked"
+            out[wrong or "fits"] += 1
+    return {"files": len(seen), **out, "lengths": dict(lengths.most_common(3))}
 
 
 def search_text(name, title):

@@ -42,11 +42,15 @@ def parse_track(text):
 def cmd_serve(cfg, _args):
     from .api import serve
     from .app import App
+    from .report import RecentLog
 
     missing = config.problems(cfg)
     if missing:
         sys.exit("trawlerr: fix the config first:\n  " + "\n  ".join(missing))
+    recent = RecentLog()
+    logging.getLogger().addHandler(recent)
     app = App(cfg)
+    app.recent_log = recent
     resumed = app.jobs.resume()
     app.jobs.start_sweeper()
     app.lifecycle.start()
@@ -397,6 +401,17 @@ def cmd_keys(cfg, args):
     return 0
 
 
+def cmd_report(cfg, args):
+    """The running service's report, to paste into a bug report."""
+    from .util import http_json
+
+    base, headers = _service(cfg, args)
+    print(http_json("GET", f"{base}/api/v1/system/report", headers=headers)["text"], end="")
+    print(
+        "Nothing in this names a song, a person, a file or an address. Have a look before you post it.", file=sys.stderr
+    )
+
+
 def cmd_check_config(cfg, _args):
     missing = config.problems(cfg)
     for m in missing:
@@ -484,6 +499,9 @@ def main(argv=None):
     p.add_argument("--scope", choices=("fetch", "admin"), default="fetch", help="what it may do (default: fetch)")
     p.add_argument("--user", action="append", help="limit it to this user (repeat for several)")
     p.add_argument("--revoke", metavar="ID", help="revoke the key with this ID")
+    r = sub.add_parser("report", help="a summary to paste into a bug report, with nothing private in it")
+    r.add_argument("--url", help="service URL (default: this machine, configured port)")
+    r.add_argument("--api-key", help="API key (default: from the config)")
     sub.add_parser("check-config", help="report missing settings, and try the connections")
     args = ap.parse_args(argv)
     handler = logging.StreamHandler()
@@ -500,6 +518,7 @@ def main(argv=None):
         "albums": cmd_albums,
         "set-password": cmd_set_password,
         "keys": cmd_keys,
+        "report": cmd_report,
         "check-config": cmd_check_config,
     }
     return commands[args.cmd](cfg, args) or 0

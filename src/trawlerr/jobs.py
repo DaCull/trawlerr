@@ -17,7 +17,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span
+from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span, in_words
 from .util import StoredStateError, connect
 
 log = logging.getLogger("trawlerr")
@@ -253,7 +253,7 @@ class Jobs:
                 self.remembered.remember(req["artist"], req["title"], payload.get("path"), self.now())
         except Exception as e:
             log.exception("track %s failed", item_id)
-            state, payload = "failed", {"state": "failed", "reason": f"{type(e).__name__}: {e}"}
+            state, payload = "failed", {"state": "failed", "reason": in_words(e)}
         self._exec(
             "UPDATE items SET state = ?, result = ?, ctx = ?, progress = '', updated = ? WHERE id = ?",
             (state, json.dumps(payload), json.dumps(ctx), self.now(), item_id),

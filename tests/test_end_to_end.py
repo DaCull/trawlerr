@@ -960,7 +960,7 @@ def test_waiting_for_an_uploader_runs_out_or_is_cancelled(tmp_path, musefs_bin):
         clock[0] += 7201
         assert app.jobs.sweep() == 1
         (t,) = call(base, "GET", f"/api/v1/requests/{job}")[1]["tracks"]
-        assert t["state"] == "not_found" and "stuck-user: still queued, remotely after 2 hours" in t["reason"]
+        assert t["state"] == "not_found" and "stuck-user: still in the uploader's queue after 2 hours" in t["reason"]
         assert any("stuck-user" in c for c in s_state["cancelled"])
 
         s_state["cancelled"].clear()

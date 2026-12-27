@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -46,6 +47,7 @@ class Result:
     timings: dict = field(default_factory=dict)  # seconds per step, rounded
     proposal: dict | None = None  # awaiting_review: what to show the requester
     parked: dict | None = None  # waiting_for_uploader: the download to come back for
+    misses: dict = field(default_factory=dict)  # not_found: what was wrong with the files there were (counts)
 
     def as_dict(self):
         return asdict(self)
@@ -71,6 +73,68 @@ def unidentified_tags(rec, own):
 
 def mmss(seconds):
     return f"{int(seconds) // 60}:{int(seconds) % 60:02d}" if seconds else "?:??"
+
+
+FAULTS = (  # what can be wrong with a file of the right song, the most telling first
+    ("length", "another length"),
+    ("version", "another version (live, a remix ...)"),
+    ("format", "not FLAC or MP3 (128 kbps or more)"),
+    ("locked", "kept for the uploader's friends"),
+    ("rejected", "turned down before"),
+)
+
+
+def why_none(found, rec):
+    """matcher.survey's counts in words."""
+    unknown = "" if rec.mbid else "; MusicBrainz doesn't know the song either, so check how it's written"
+    files = found.get("files", 0)
+    if not files:
+        return f"the searches found nothing at all, so nobody online shares it right now{unknown}"
+    about = f"{files} file{'' if files == 1 else 's'}"
+    faults = [(found[k], k, text) for k, text in FAULTS if found.get(k)]
+    if not faults:
+        return f"the searches found {about}, but none is this song{unknown}"
+    said = []
+    for n, k, text in faults:
+        if k == "length":
+            lengths = ", ".join(mmss(s) for s in found.get("lengths") or {})
+            text += f" ({lengths}; it should be {mmss(rec.length_s)})"
+        said.append(text if len(faults) == 1 else f"{n} {text}")
+    right = sum(n for n, _, _ in faults)
+    which = (
+        "the one file found is" if files == 1 else f"{right} of the {files} files found {'is' if right == 1 else 'are'}"
+    )
+    can = "it can't" if right == 1 else "none can"
+    return f"{which} this song, but {can} be used: {', '.join(said)}{unknown}"
+
+
+def in_words(e):
+    """An error as the reason a song failed, plainly if it's one people meet."""
+    text = f"{type(e).__name__}: {e}"
+    if isinstance(e, HttpError) and "/api/v0/" in e.url:  # slskd's
+        if re.search(r"logged in|must be connected", e.body or "", re.IGNORECASE):
+            return f"slskd isn't logged in to Soulseek ({text})"
+        if e.status in (401, 403):
+            return f"slskd turned down trawlerr's key ({text})"
+    if isinstance(e, OSError) and "refused" in str(e).lower():
+        return f"slskd, or another service trawlerr needs, isn't running ({text})"
+    return text
+
+
+# slskd's words for how a download ended, in plainer ones
+ENDINGS = {
+    "rejected": "the uploader refused",
+    "timedout": "the uploader stopped answering",
+    "errored": "the transfer broke off",
+    "cancelled": "the transfer was cancelled",
+    "aborted": "the transfer broke off",
+}
+
+
+def ending(state):
+    """'Completed, Rejected' -> 'the uploader refused'."""
+    last = state.lower().rpartition(",")[2].strip()
+    return ENDINGS.get(last, state.lower())
 
 
 def info_of(rec):
@@ -235,7 +299,7 @@ class Acquirer:
                         rec = alt
                         break
             if not cands:
-                return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
+                return self._nothing_fits("no matching file on Soulseek", rec, artist, memo, rejected_of(ctx))
             if ctx.get("review"):
                 return self._propose(rec, artist, title, cands, timings)
             return self._fetch(rec, cands, progress, timings, ctx)
@@ -296,9 +360,10 @@ class Acquirer:
 
         def fresh(note):
             progress(f"searching Soulseek again for {rec.artist} - {rec.title}")
-            new = self._search(rec, artist, title, progress, timings, None, rejected_of(ctx))
+            memo = {}
+            new = self._search(rec, artist, title, progress, timings, None, rejected_of(ctx), memo)
             if not new:
-                return Result("not_found", "no other matching file on Soulseek", recording=info_of(rec))
+                return self._nothing_fits("no other matching file on Soulseek", rec, artist, memo, rejected_of(ctx))
             return self._propose(rec, artist, title, new, timings, note)
 
         if action == "another":  # the top choice is wrong: show the next one
@@ -326,9 +391,10 @@ class Acquirer:
             # accept: fetch the best, falling back down the list; a list older than a
             # few minutes is searched again first, since uploaders come and go
             if not cands or self.now() - proposal["searched_at"] > STALE_S:
-                cands = self._search(rec, artist, title, progress, timings, None, rejected) or cands
+                memo = {}
+                cands = self._search(rec, artist, title, progress, timings, None, rejected, memo) or cands
             if not cands:
-                return Result("not_found", "no matching file on Soulseek", recording=info_of(rec))
+                return self._nothing_fits("no matching file on Soulseek", rec, artist, memo, rejected)
             return self._fetch(rec, cands, progress, timings, ctx)
 
     def reject(self, path, source, ctx):
@@ -399,7 +465,9 @@ class Acquirer:
     def _failed(self, rec, why, tried, of, failures):
         detail = "; ".join(failures[:5]) + (" ..." if len(failures) > 5 else "")
         detail = f" ({detail})" if detail else ""
-        return Result("not_found", f"{why} after {tried} of {of} candidates{detail}", recording=info_of(rec))
+        ends = Counter(f.partition(": ")[2] for f in failures)  # without whose they were
+        what = f"{why} after {tried} of {of} candidates{detail}"
+        return Result("not_found", what, recording=info_of(rec), misses={"downloads": dict(ends)})
 
     def _finish(self, rec, cand, path, progress, timings):
         """Register a downloaded file and find it in Navidrome; None if it's unusable
@@ -450,10 +518,10 @@ class Acquirer:
             return "wait", f"queued again with {cand.username}"
         state = t.get("state", "")
         if state.startswith("Completed"):
-            return ("done", None) if "Succeeded" in state else ("failed", state.lower())
+            return ("done", None) if "Succeeded" in state else ("failed", ending(state))
         if self.now() > parked["until"]:
             self.slskd.cancel(cand.username, t.get("id"))
-            return "failed", f"still {state.lower()} after {human_span(parked.get('window') or 0)}"
+            return "failed", f"still in the uploader's queue after {human_span(parked.get('window') or 0)}"
         place = t.get("placeInQueue")
         if any(state.startswith(q) for q in QUEUED_STATES):
             return "wait", f"queued by {cand.username}" + (f", place {place} in their queue" if place else "")
@@ -479,6 +547,32 @@ class Acquirer:
             )
 
     # -- steps -------------------------------------------------------------
+    @staticmethod
+    def _names(rec, artist):
+        """The artist names a matching file's path may carry."""
+        names = matcher.name_list(rec.artist_names) if rec.artist_names else matcher.name_list(rec.artist)
+        if rec.artist_names:
+            names += [n for n in matcher.name_list([rec.artist, artist]) if n not in names]
+        return names
+
+    @staticmethod
+    def _albums(rec):
+        return [a for a in [rec.album, *rec.album_titles] if a]
+
+    def _nothing_fits(self, what, rec, artist, memo, rejected):
+        """not_found, with what was wrong with the files the searches brought. memo: the
+        results by query."""
+        found = matcher.survey(
+            [r for responses in memo.values() for r in responses or []],
+            rec.title,
+            self._names(rec, artist),
+            rec.length_s,
+            self.cfg.duration_tolerance_s,
+            self._albums(rec),
+            rejected,
+        )
+        return Result("not_found", f"{what}: {why_none(found, rec)}", recording=info_of(rec), misses=found)
+
     def _search(self, rec, artist, title, progress, timings=None, early=None, rejected=frozenset(), memo=None):
         timings = {} if timings is None else timings
         memo = {} if memo is None else memo
@@ -502,9 +596,7 @@ class Acquirer:
         # back empty while the files are there. The matcher still requires a credited
         # artist in the file's path, so this widens the search, not what counts as a match.
         add("", rec.title)
-        names = matcher.name_list(rec.artist_names) if rec.artist_names else matcher.name_list(rec.artist)
-        if rec.artist_names:
-            names += [n for n in matcher.name_list([rec.artist, artist]) if n not in names]
+        names = self._names(rec, artist)
 
         def pick(responses):
             found = matcher.candidates(
@@ -514,7 +606,7 @@ class Acquirer:
                 rec.length_s,
                 self.cfg.duration_tolerance_s,
                 self.cfg.max_candidates,
-                albums=[a for a in [rec.album, *rec.album_titles] if a],
+                albums=self._albums(rec),
             )
             return [c for c in found if (c.username, c.filename) not in rejected]
 
@@ -561,6 +653,8 @@ class Acquirer:
                     self.sleep(5)
                     continue
                 log.info("enqueue refused by %s: %s", cand.username, e)
+                if slow:
+                    return None, "the uploader couldn't be reached"
                 return None, f"slskd refused to queue it ({e.status}: {e.body[:120]})"
         started = self.clock()
         last_bytes, last_move, seen = -1, started, False
@@ -582,14 +676,17 @@ class Acquirer:
                 if "Succeeded" in state:
                     path = self.slskd.local_path(cand.filename, cand.size or None)
                     return (path, None) if path else (None, "finished, but the file isn't in the downloads folder")
-                return None, state.lower()
+                return None, ending(state)
             now = self.clock()
             if any(state.startswith(q) for q in QUEUED_STATES):
                 if now - started > self.cfg.start_timeout_s:
                     if may_park:
                         return None, PARKED
                     self.slskd.cancel(cand.username, t.get("id"))
-                    return None, f"still {state.lower()} after {self.cfg.start_timeout_s}s"
+                    return (
+                        None,
+                        f"didn't start within {human_span(self.cfg.start_timeout_s)}, still in the uploader's queue",
+                    )
                 continue
             done = t.get("bytesTransferred") or 0
             if done != last_bytes:

@@ -75,5 +75,11 @@ echo "== the folders can be written to"
 docker compose exec -T trawlerr python -c "
 for d in ('/loose', '/downloads', '/config'):
     open(d + '/try', 'w').close(); __import__('os').remove(d + '/try')"
+echo "== the bug reports"
+docker compose exec -T trawlerr trawlerr report | tee report.txt
+docker compose exec -T reckonerr reckonerr report | tee -a report.txt
+if grep "couldn't be read" report.txt || grep -F -e "$key" -e "$(sed -n 's/^SLSKD_API_KEY=//p' .env)" report.txt; then
+  echo "a part of a report is missing, or a key is in it"; exit 1
+fi
 docker compose ps
 echo "all of it works"

@@ -311,8 +311,29 @@ async function runTask(name) {
   catch (e) { toast(e.message, true); }
 }
 
+let tried = null; // read again after ten minutes: it looks at every fetched file
+async function triedSongs() {
+  if (!tried || Date.now() - tried.at > 600000) tried = { at: Date.now(), n: await api("/api/v1/system/tried") };
+  return tried.n;
+}
+async function bugReport() {
+  let text;
+  try { text = (await api("/api/v1/system/report")).text; } catch (e) { return toast(e.message, true); }
+  const area = h("textarea", { class: "report", readonly: true, rows: 18, "aria-label": "The report" });
+  area.value = text;
+  const copy = h("button", { class: "btn primary", type: "button", onclick: async () => {
+    try { await navigator.clipboard.writeText(text); } catch { area.select(); document.execCommand("copy"); } // no clipboard over plain HTTP
+    copy.textContent = "Copied";
+  } }, "Copy");
+  const dlg = h("dialog", { class: "wide" }, h("form", { method: "dialog" }, h("h2", {}, "Bug report"),
+    h("p", { class: "note" }, "Paste this into an issue on GitHub, with what you did and what happened. It names no songs, people, files or addresses, but have a look before you post it."),
+    area, h("div", { class: "actions" }, copy, h("a", { class: "btn", href: "https://github.com/DaCull/trawlerr/issues/new/choose", rel: "noreferrer", target: "_blank" }, "Open an issue"), h("button", { class: "btn", value: "no" }, "Close"))));
+  dlg.addEventListener("close", () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
 async function pageStatus() {
-  const s = await api("/api/v1/system/status");
+  const [s, n] = await Promise.all([api("/api/v1/system/status"), triedSongs()]);
   const tone = { ok: ["OK", "ok"], warn: ["Warning", "warn"], error: ["Not answering", "bad"], off: ["Off", "off"] };
   const health = s.health.map((c) => h("tr", {}, h("th", { scope: "row" }, c.name),
     h("td", {}, h("span", { class: `state dot ${(tone[c.state] || tone.off)[1]}` }, (tone[c.state] || tone.off)[0])), h("td", {}, h("span", { class: "dim" }, c.detail))));
@@ -320,7 +341,14 @@ async function pageStatus() {
     sortable(h("td", {}, t.enabled ? clock(t.next) : "off"), t.enabled ? t.next : null), h("td", {}, h("button", { class: "btn small", disabled: !t.enabled || t.running, onclick: () => runTask(t.name) }, "Run now"))));
   const a = s.about;
   return [
-    head("Status", null, h("button", { class: "btn", onclick: render }, "Check again")),
+    head("Status", null, h("button", { class: "btn", onclick: bugReport }, "Bug report"), h("button", { class: "btn", onclick: render }, "Check again")),
+    h("h2", {}, "Songs tried, albums earned"),
+    n.songs ? h("div", { class: "strip" },
+      h("span", {}, h("span", { class: "k" }, "Songs tried"), `${n.songs.toLocaleString()}, ${n.songs_30_days.toLocaleString()} in the last 30 days`),
+      h("span", {}, h("span", { class: "k" }, "From"), `${n.albums_of_songs.toLocaleString()} album${n.albums_of_songs === 1 ? "" : "s"}`),
+      h("span", {}, h("span", { class: "k" }, "Albums that came whole"), n.albums_got.toLocaleString() + (n.albums_bytes ? ` (${gb(n.albums_bytes)})` : "")),
+      h("span", {}, h("span", { class: "k" }, "Fetched songs here now"), n.kept.toLocaleString() + (n.kept_bytes ? ` (${gb(n.kept_bytes)})` : "")))
+      : h("p", { class: "note" }, "No songs fetched yet."),
     h("h2", {}, "Health"),
     table([["Service", "18%"], ["State", "14%"], ["Details", "68%"]], health, "", { id: "health" }),
     h("h2", {}, "Background tasks"),

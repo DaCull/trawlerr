@@ -17,7 +17,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.19, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
+Status: v0.20, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
 or stay untouched behind [musefs](https://github.com/DaCull/musefs): see
 [Where the songs go](#where-the-songs-go).
 
@@ -452,6 +452,7 @@ trawlerr albums                                  # album upgrades waiting at the
 trawlerr set-password                            # for the web UI
 trawlerr keys --add reckonerr                    # a named key for one client (shown once)
 trawlerr check-config
+trawlerr report                                  # a summary to paste into a bug report
 ```
 
 In a container: `docker exec trawlerr trawlerr get "Artist - Title"` (with
@@ -468,6 +469,15 @@ over the file: `TRAWLERR__GATE__PER_DAY=3` is `per_day = 3` under `[gate]`. A li
 with commas. The keys have shorter names too, such as `TRAWLERR_API_KEY`.
 
 `trawlerr check-config` says what's missing, and tries each connection.
+
+## Something's wrong?
+
+A song that wasn't found says why, in History: nobody online shares it, there are only other
+versions or lengths of it, or every uploader refused. Often it's there another day.
+
+For anything else, open an issue with what you did, what happened, and the text from **System >
+Status > Bug report** (or `trawlerr report`). It's made for posting in public: it has versions,
+counts and kinds of errors, and no songs, people, file names, addresses or keys.
 
 Set the container's time zone (`TZ=Europe/Berlin`, say, under `environment:` in
 compose) so the times in trawlerr's log and command-line output are local; the web
