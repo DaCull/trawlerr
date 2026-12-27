@@ -771,7 +771,7 @@ function kv(title, values, labels = {}, keys = null) {
   });
   return [h("h2", {}, title), h("div", { class: "box" }, h("table", { class: "t kv" }, h("tbody", {}, rows)))];
 }
-const READONLY = () => h("div", { class: "banner info" }, "Connections, keys and users are set in trawlerr.toml (see the README): change them there and restart trawlerr. The gate and lifecycle settings can be changed on their own pages.");
+const READONLY = () => h("div", { class: "banner info" }, "Connections, keys and users are set in trawlerr.toml (see the guide in trawlerr's docs): change them there and restart trawlerr. The gate and lifecycle settings can be changed on their own pages.");
 
 async function pageGeneral() {
   const s = await settings();

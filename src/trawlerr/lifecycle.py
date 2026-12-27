@@ -7,8 +7,8 @@ trawlerr's database and refreshed every `signals_every_s`.
 
 Tracks in the judged libraries get a verdict from each user who can see them, by
 the policy's rules (policy.py), and the verdicts are combined: tracks to upgrade
-(fetch the album; not acted on yet), to purge, and blocks per user (recorded; not
-enforced on requests yet). Only loose-store tracks can actually be removed, only
+(their albums go to the gate, gate.py), to purge, and blocks per user (which every
+request for that user is checked against). Only loose-store tracks can actually be removed, only
 when proposed, and only when asked for by ID. Loose tracks are matched to their
 Navidrome songs by the song ID noted when trawlerr fetched them, else MusicBrainz
 ID, else title and artist; same-tagged copies aren't guessed."""
