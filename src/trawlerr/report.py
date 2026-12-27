@@ -26,6 +26,7 @@ FAULTS = {
     "version": "another version",
     "length": "another length",
     "format": "another format",
+    "hollow": "too small",
     "locked": "locked",
     "rejected": "turned down before",
 }
@@ -41,6 +42,8 @@ ENDED = (  # how a download can end (acquire.py); anything else is counted as "o
     "out of time",
     "finished, but the file isn't in the downloads folder",
     "the file isn't readable audio",
+    "the file is silent or cut short",
+    "the file is",
     "slskd refused to queue it",
     "slskd lost the download",
 )

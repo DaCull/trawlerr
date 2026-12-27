@@ -20,7 +20,7 @@ url = "http://slskd:5030"
 api_key = ""                         # an slskd API key with read-write access
 downloads_dir = "/storage/music/downloads/soulseek"   # slskd's downloads folder, same path as in slskd
 search_timeout_s = 15
-search_interval_s = 5.0              # at least this long between searches
+search_interval_s = 7.0              # at least this long between searches (Soulseek turns away who searches too often)
 
 [library]
 # Where fetched songs go. "folder": ordinary tagged files in a folder of their own, which is
@@ -50,6 +50,7 @@ track_timeout_s = 1800               # give up on a track after this long
 start_timeout_s = 120                # move to the next candidate if a download hasn't started (or stalls)
 duration_tolerance_s = 3.0
 max_candidates = 8
+offline_wait_s = 21600               # how long a track waits if slskd loses its Soulseek login (6 h)
 review_window_s = 3600               # how long a review waits for an answer, unless the request says
 review_window_max_s = 604800         # the longest a request may ask for (7 days)
 queue_wait_s = 172800                # how long the last file may wait in its uploader's queue (48 h)

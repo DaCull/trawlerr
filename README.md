@@ -17,7 +17,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.20, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
+Status: v0.21, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
 or stay untouched behind [musefs](https://github.com/DaCull/musefs): see
 [Where the songs go](#where-the-songs-go).
 

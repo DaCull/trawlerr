@@ -1,5 +1,15 @@
 # What's new in trawlerr
 
+## 0.21.0 (2026-12-26)
+
+- Silent files aren't taken for songs: some people share them under real names, with the right
+  length. Files too small to hold music are passed over, and every download's own length and
+  size are checked before it's kept.
+- When slskd loses its Soulseek login, tracks wait for it (6 hours at most,
+  `[acquire] offline_wait_s`) instead of failing.
+- Searches start 7 seconds apart instead of 5, so the Soulseek server is less likely to turn
+  you away. If your config file has `search_interval_s = 5.0`, take it out to get this.
+
 ## 0.20.0 (2026-12-26)
 
 - A song that wasn't found says why: nobody shares it right now, the files found are other

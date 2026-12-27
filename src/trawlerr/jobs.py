@@ -17,7 +17,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, human_span, in_words
+from .acquire import ON_TIMEOUT, PARKED, QUEUE_WAIT_S, REVIEW_WINDOW_S, Stopping, human_span, in_words
 from .util import StoredStateError, connect
 
 log = logging.getLogger("trawlerr")
@@ -251,6 +251,8 @@ class Jobs:
                 ctx["v"] = STATE_VERSION  # the shape of what's saved, for later versions
             if state == "fetched" and self.remembered is not None and req.get("artist") and req.get("title"):
                 self.remembered.remember(req["artist"], req["title"], payload.get("path"), self.now())
+        except Stopping:
+            return  # still "working": resume() takes it up at the next start
         except Exception as e:
             log.exception("track %s failed", item_id)
             state, payload = "failed", {"state": "failed", "reason": in_words(e)}
@@ -576,6 +578,9 @@ class Jobs:
         return {r["path"]: r["navidrome_id"] for r in rows}
 
     def shutdown(self):
+        stopping = getattr(self.acquirer, "stopping", None)
+        if stopping is not None:  # whoever waits for slskd to come back stops waiting
+            stopping.set()
         self._stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
 

@@ -25,7 +25,7 @@ class Slskd:
     api_key: str = ""
     downloads_dir: str = "/storage/music/downloads/soulseek"
     search_timeout_s: int = 15
-    search_interval_s: float = 5.0
+    search_interval_s: float = 7.0  # the Soulseek server turns away who searches too often
 
 
 @dataclass
@@ -60,6 +60,7 @@ class Acquire:
     start_timeout_s: int = 120
     duration_tolerance_s: float = 3.0
     max_candidates: int = 8
+    offline_wait_s: int = 6 * 3600  # how long a track waits for slskd to log in to Soulseek again
     # how long a track waits for a review answer, unless the request says otherwise,
     # and the longest any request may ask for
     review_window_s: int = 3600

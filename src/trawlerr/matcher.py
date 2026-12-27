@@ -120,6 +120,17 @@ def file_format(f):
     return None
 
 
+# Some people share silence under the names of songs, with their exact lengths. It packs far
+# smaller than music does, so a file needs at least this many bits for each second.
+LEAST_BITS = {"flac": 48_000}
+LEAST_BITS_LOSSY = 12_000
+
+
+def hollow(fmt, size, length):
+    """Is this file too small to hold music of its length? (Not if either isn't known.)"""
+    return bool(size and length) and size * 8 / length < LEAST_BITS.get(fmt, LEAST_BITS_LOSSY)
+
+
 def artist_names(artist):
     """'A & B feat. C' -> ['a', 'b', 'c'] (normalised)."""
     return [norm(p) for p in split_artists(artist)]
@@ -219,6 +230,8 @@ def candidates(responses, title, artist, length_s, tolerance_s=3.0, limit=8, alb
             length = f.get("length")
             if length_s and length is not None and abs(length - length_s) > tolerance_s:
                 continue
+            if hollow(fmt, f.get("size"), length):
+                continue
             if not is_match(title, artist, f.get("filename", ""), albums):
                 continue
             c = Candidate(
@@ -242,7 +255,7 @@ def candidates(responses, title, artist, length_s, tolerance_s=3.0, limit=8, alb
 
 def survey(responses, title, artist, length_s, tolerance_s=3.0, albums=(), rejected=frozenset()):
     """What became of every file in some search results: {"files": all of them, "song": not
-    this song, "version", "format", "length", "locked", "rejected": the song, but not usable,
+    this song, "version", "format", "length", "hollow", "locked", "rejected": the song, but not usable,
     "lengths": {seconds: files} of those with another length}. Each file counts once, for the
     first thing that's wrong with it."""
     out, seen = Counter(), set()
@@ -262,6 +275,8 @@ def survey(responses, title, artist, length_s, tolerance_s=3.0, albums=(), rejec
                 lengths[round(length)] += 1
             if not wrong and not file_format(f):
                 wrong = "format"
+            if not wrong and hollow(file_format(f), f.get("size"), length):
+                wrong = "hollow"
             if not wrong and f.get("isLocked"):
                 wrong = "locked"
             out[wrong or "fits"] += 1

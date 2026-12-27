@@ -204,7 +204,7 @@ def test_full_flow(tmp_path, musefs_bin):
                     {
                         "filename": "Music\\Someone Else\\Maple Leaf Rag.flac",
                         "extension": "flac",
-                        "size": 1,
+                        "size": 0,
                         "length": 3,
                     }
                 ],
@@ -214,7 +214,7 @@ def test_full_flow(tmp_path, musefs_bin):
                 "hasFreeUploadSlot": True,
                 "queueLength": 0,
                 "uploadSpeed": 9_000_000,
-                "files": [{"filename": base + ".flac", "extension": "flac", "size": 1, "length": 400}],
+                "files": [{"filename": base + ".flac", "extension": "flac", "size": 0, "length": 400}],
             },
         ]
 
@@ -348,7 +348,7 @@ def test_duo_name_is_searched_and_matched_whole():
                     "queueLength": 0,
                     "uploadSpeed": 1_000_000,
                     "files": [
-                        {"filename": fn, "extension": fn[-4:].strip("."), "bitRate": 320, "length": 300, "size": 9}
+                        {"filename": fn, "extension": fn[-4:].strip("."), "bitRate": 320, "length": 300, "size": 0}
                     ],
                 }
                 for u, fn in files.items()
@@ -395,7 +395,7 @@ def test_owned_by_typed_name_skips_musicbrainz_and_early_search_is_reused():
                     "hasFreeUploadSlot": True,
                     "queueLength": 0,
                     "uploadSpeed": 1_000_000,
-                    "files": [{"filename": fn, "extension": "flac", "length": 220, "size": 9}],
+                    "files": [{"filename": fn, "extension": "flac", "length": 220, "size": 0}],
                 }
             ]
 
@@ -661,7 +661,7 @@ def test_other_recordings_tried_when_none_of_the_files_fit():
                     "hasFreeUploadSlot": True,
                     "queueLength": 0,
                     "uploadSpeed": 1_000_000,
-                    "files": [{"filename": fn, "extension": "flac", "length": 320, "size": 9}],
+                    "files": [{"filename": fn, "extension": "flac", "length": 320, "size": 0}],
                 }
             ]
 

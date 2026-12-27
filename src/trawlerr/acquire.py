@@ -19,6 +19,7 @@ log = logging.getLogger("trawlerr")
 QUEUED_STATES = ("Requested", "Queued", "Initializing")
 REVIEW_WINDOW_S = 3600  # default wait for a review answer (config: acquire.review_window_s)
 QUEUE_WAIT_S = 48 * 3600  # default wait in the last uploader's queue (config: acquire.queue_wait_s)
+OFFLINE_POLL_S = 30  # how often slskd is tried while it has no connection to Soulseek
 PARKED = "waiting_for_uploader"  # set aside in an uploader's queue; checked every minute
 ON_TIMEOUT = ("expire", "accept", "skip")  # what an unanswered review turns into
 
@@ -33,6 +34,7 @@ def human_span(seconds):
     return f"{seconds} seconds"
 
 
+LENGTH_SLACK_S = 10  # a download may be this much longer or shorter than the recording: editions differ a little
 STALE_S = 900  # an accepted list older than this is searched again before downloading
 
 
@@ -79,6 +81,7 @@ FAULTS = (  # what can be wrong with a file of the right song, the most telling 
     ("length", "another length"),
     ("version", "another version (live, a remix ...)"),
     ("format", "not FLAC or MP3 (128 kbps or more)"),
+    ("hollow", "too small to hold a song (silence, or cut short)"),
     ("locked", "kept for the uploader's friends"),
     ("rejected", "turned down before"),
 )
@@ -112,7 +115,7 @@ def in_words(e):
     """An error as the reason a song failed, plainly if it's one people meet."""
     text = f"{type(e).__name__}: {e}"
     if isinstance(e, HttpError) and "/api/v0/" in e.url:  # slskd's
-        if re.search(r"logged in|must be connected", e.body or "", re.IGNORECASE):
+        if logged_out(e):
             return f"slskd isn't logged in to Soulseek ({text})"
         if e.status in (401, 403):
             return f"slskd turned down trawlerr's key ({text})"
@@ -163,6 +166,34 @@ def bare_title_keep_case(title):
     return re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", title).strip() or title
 
 
+class Stopping(Exception):
+    """trawlerr is shutting down: the track is taken up again at the next start."""
+
+
+def logged_out(e):
+    """Is this slskd saying it has no connection to Soulseek?"""
+    return isinstance(e, HttpError) and bool(re.search(r"logged in|must be connected", e.body or "", re.IGNORECASE))
+
+
+def fault_in(path, rec, chosen=False):
+    """What's wrong with a downloaded file, or None: uploaders' listings can say anything, so
+    its own length and size are looked at. chosen: someone picked this very file, so its
+    length is their business."""
+    try:
+        import mutagen
+
+        audio = mutagen.File(path)
+        length, size = float(audio.info.length), os.path.getsize(path)
+    except Exception as e:  # noqa: BLE001 - registering it says whether it's audio at all
+        log.info("measuring a download failed: %s", type(e).__name__)
+        return None
+    if matcher.hollow(path.rsplit(".", 1)[-1].lower(), size, length):
+        return "the file is silent or cut short (deleted)"
+    if rec.length_s and not chosen and abs(length - rec.length_s) > LENGTH_SLACK_S:
+        return f"the file is {mmss(length)} long, not {mmss(rec.length_s)} (deleted)"
+    return None
+
+
 class Acquirer:
     def __init__(self, cfg, mb, slskd, library, navidrome, clock=time.monotonic, sleep=time.sleep, now=time.time):
         self.cfg = cfg.acquire
@@ -171,6 +202,7 @@ class Acquirer:
         self.remembered = None  # set by App: which file answered which request wording
         self.blocked = None  # set by App: (user, artist, title, mbid) -> the block, or None
         self._scan_lock = threading.Lock()
+        self.stopping = threading.Event()  # set when trawlerr shuts down
         self._keys_lock = threading.Lock()
         self._key_locks = {}
         # early Soulseek searches, run while MusicBrainz is asked; one per running track
@@ -187,6 +219,23 @@ class Acquirer:
     def _lock_for(self, key):
         with self._keys_lock:
             return self._key_locks.setdefault(key, threading.Lock())
+
+    def _online(self, ask, progress=lambda msg: None):
+        """ask() of slskd; while that has no connection to Soulseek (it restarts, or the server
+        turned it away for a while), wait and try again."""
+        until = self.clock() + self.cfg.offline_wait_s
+        while True:
+            try:
+                return ask()
+            except HttpError as e:
+                if not logged_out(e) or self.clock() >= until:
+                    raise
+                progress("waiting for slskd to log in to Soulseek")
+                log.info("slskd isn't logged in to Soulseek; waiting")
+            for _ in range(OFFLINE_POLL_S):
+                if self.stopping.is_set():
+                    raise Stopping
+                self.sleep(1)
 
     # -- entry point ---------------------------------------------------------
     def acquire(self, req, progress=lambda msg: None, ctx=None):
@@ -253,7 +302,7 @@ class Acquirer:
         early = None
         if artist and title:
             q = matcher.search_text(matcher.lead_name(artist), title)
-            early = (q, self._pool.submit(self.slskd.search, q))
+            early = (q, self._pool.submit(self._online, lambda: self.slskd.search(q), progress))
             progress(f"searching Soulseek for '{q}'; identifying on MusicBrainz")
         try:
             with self._timed(timings, "musicbrainz"):
@@ -384,7 +433,7 @@ class Acquirer:
                 pool = [revive(matcher.Candidate, c) for c in proposal.get("candidates") or []]
                 if not 0 <= n < len(pool):
                     raise ValueError(f"no candidate {n}")
-                result = self._fetch(rec, [pool[n]], progress, timings, ctx)
+                result = self._fetch(rec, [pool[n]], progress, timings, ctx, chosen=True)
                 if result.state in ("fetched", PARKED):
                     return result
                 return fresh(f"that file couldn't be fetched ({result.reason}); fresh search results")
@@ -419,7 +468,8 @@ class Acquirer:
             return Result("in_library", f"matched by {owned.how}", song, owned.path, info_of(rec))
         return None
 
-    def _fetch(self, rec, cands, progress, timings, ctx=None):
+    def _fetch(self, rec, cands, progress, timings, ctx=None, chosen=False):
+        """chosen: someone picked this file, rather than trawlerr."""
         deadline = self.clock() + self.cfg.track_timeout_s
         queue_wait = (ctx or {}).get("queue_wait", 0)
         tried, failures = 0, []
@@ -444,6 +494,7 @@ class Acquirer:
                     parked={
                         "rec": asdict(rec),
                         "cand": asdict(cand),
+                        "chosen": chosen,
                         "since": self.now(),
                         "until": until,
                         "window": queue_wait,
@@ -455,10 +506,10 @@ class Acquirer:
             if not path:
                 failures.append(f"{cand.username}: {why}")
                 continue
-            result = self._finish(rec, cand, path, progress, timings)
+            result, why = self._finish(rec, cand, path, progress, timings, chosen)
             if result:
                 return result
-            failures.append(f"{cand.username}: the file isn't readable audio (deleted)")
+            failures.append(f"{cand.username}: {why}")
         why = "timed out" if self.clock() >= deadline else "every candidate failed"
         return self._failed(rec, why, tried, len(cands), failures)
 
@@ -469,10 +520,15 @@ class Acquirer:
         what = f"{why} after {tried} of {of} candidates{detail}"
         return Result("not_found", what, recording=info_of(rec), misses={"downloads": dict(ends)})
 
-    def _finish(self, rec, cand, path, progress, timings):
-        """Register a downloaded file and find it in Navidrome; None if it's unusable
-        (it's deleted)."""
+    def _finish(self, rec, cand, path, progress, timings, chosen=False):
+        """Register a downloaded file and find it in Navidrome: (result, None), or (None, why)
+        if it's unusable (it's deleted)."""
         progress("downloaded; registering")
+        fault = fault_in(path, rec, chosen)
+        if fault:
+            log.info("a download from %s wasn't kept: %s", cand.username, fault)
+            self._discard(path)
+            return None, fault
         stored = {}  # the title and artist the store ends up with, to find the song by
 
         def tags_for(own, stored=stored):
@@ -488,17 +544,11 @@ class Acquirer:
         except RuntimeError as e:  # it couldn't be read: a broken or fake file
             log.warning("unusable download from %s: %s", cand.username, e)
             self._discard(path)
-            return None
+            return None, "the file isn't readable audio (deleted)"
         with self._timed(timings, "scan"):
             song = self._scan_and_find(rec, stored.get("title"), stored.get("artist"))
-        return Result(
-            "fetched",
-            "",
-            song,
-            path,
-            info_of(rec),
-            {"user": cand.username, "file": cand.filename, "format": cand.label},
-        )
+        source = {"user": cand.username, "file": cand.filename, "format": cand.label}
+        return Result("fetched", "", song, path, info_of(rec), source), None
 
     # -- waiting in an uploader's queue -------------------------------------------
     def poll_parked(self, parked):
@@ -542,9 +592,8 @@ class Acquirer:
             path = self.slskd.local_path(cand.filename, cand.size or None)
             if not path:
                 return self.parked_failed(parked, "finished, but the file isn't in the downloads folder")
-            return self._finish(rec, cand, path, progress, timings) or self.parked_failed(
-                parked, "the file isn't readable audio (deleted)"
-            )
+            result, why = self._finish(rec, cand, path, progress, timings, parked.get("chosen", False))
+            return result or self.parked_failed(parked, why)
 
     # -- steps -------------------------------------------------------------
     @staticmethod
@@ -612,14 +661,13 @@ class Acquirer:
 
         if early:  # the search started alongside the MusicBrainz lookup
             q, fut = early
-            done.add(q)
             try:
                 with self._timed(timings, "search"):  # only the wait past the lookup counts
-                    responses = fut.result()
-            except Exception as e:  # noqa: BLE001 - fall through to the other queries
+                    memo[q] = fut.result()
+            except Stopping:
+                raise
+            except Exception as e:  # noqa: BLE001 - it's tried again below, with the other queries
                 log.info("early search for %r failed: %s", q, e)
-                responses = []
-            memo[q] = responses
         for q, responses in list(memo.items()):  # results already in hand cost nothing
             done.add(q)
             cands = pick(responses)
@@ -630,7 +678,7 @@ class Acquirer:
                 continue
             progress(f"searching Soulseek for '{q}'")
             with self._timed(timings, "search"):
-                responses = memo[q] = self.slskd.search(q)
+                responses = memo[q] = self._online(lambda q=q: self.slskd.search(q), progress)
             cands = pick(responses)
             if cands:
                 return cands
@@ -641,7 +689,7 @@ class Acquirer:
         With may_park, a file still queued by its uploader is left queued: (None, PARKED)."""
         for attempt in range(3):
             try:
-                self.slskd.enqueue(cand.username, cand.filename, cand.size)
+                self._online(lambda: self.slskd.enqueue(cand.username, cand.filename, cand.size))
                 break
             except HttpError as e:
                 # slskd gives up after 5 s when the uploader's computer is slow to answer;
