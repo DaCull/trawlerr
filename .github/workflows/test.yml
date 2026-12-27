@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -17,8 +18,8 @@ jobs:
       NAVIDROME_VERSION: 0.65.0
       NAVIDROME_SHA256: 27a0509daa301c42a8e2b72acbec5152ac549b53f34f882eb48354c68ee7a3e8
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: ffmpeg and musefs (for the end-to-end tests)

@@ -401,8 +401,49 @@ def cmd_check_config(cfg, _args):
     missing = config.problems(cfg)
     for m in missing:
         print("missing:", m)
-    print("config OK" if not missing else "config incomplete")
-    return 1 if missing else 0
+    if missing:
+        print("config incomplete")
+        return 1
+    failed = 0
+    for name, check in connections(cfg):
+        try:
+            print(f"{name}: {check()}")
+        except Exception as e:  # noqa: BLE001 - said, and the others are still checked
+            print(f"{name}: failed ({e})")
+            failed += 1
+    print("config OK" if not failed else "config has problems")
+    return 1 if failed else 0
+
+
+def connections(cfg):
+    """(what, how to check it) for each service in the config."""
+    from .lidarr import Lidarr
+    from .lifecycle import resolve
+    from .navidrome import Navidrome
+    from .slskd import Slskd
+
+    def slskd():
+        state = (Slskd(cfg.slskd)._call("GET", "/application", timeout=10) or {}).get("server") or {}
+        if state.get("isLoggedIn") or "LoggedIn" in str(state.get("state", "")):
+            return "the key works, logged in to Soulseek"
+        return "the key works; warning: not logged in to Soulseek (are the name and password right? see slskd's log)"
+
+    def navidrome(api_key):
+        server = Navidrome(cfg.navidrome).as_user(api_key)
+        who, names = server.username(), [x["name"] for x in server.libraries()]
+        wanted = cfg.lifecycle.loose_library
+        if resolve(wanted, names) is None:
+            raise RuntimeError(
+                f"the key works, but {who} sees no library called {wanted!r}, only {', '.join(names) or 'none'}: "
+                "add it in Navidrome (Settings > Libraries), and let them see it"
+            )
+        return f"the key works (user {who}), and they see the library {wanted!r}"
+
+    out = [("slskd", slskd), ("navidrome", lambda: navidrome(cfg.navidrome.api_key))]
+    out += [(f"navidrome, {u.name}", lambda key=u.navidrome_api_key: navidrome(key)) for u in cfg.users]
+    if cfg.lidarr.url:
+        out.append(("lidarr", lambda: f"Lidarr {(Lidarr(cfg.lidarr)._get('/system/status') or {}).get('version', '')}"))
+    return out
 
 
 def main(argv=None):
@@ -443,7 +484,7 @@ def main(argv=None):
     p.add_argument("--scope", choices=("fetch", "admin"), default="fetch", help="what it may do (default: fetch)")
     p.add_argument("--user", action="append", help="limit it to this user (repeat for several)")
     p.add_argument("--revoke", metavar="ID", help="revoke the key with this ID")
-    sub.add_parser("check-config", help="report missing settings")
+    sub.add_parser("check-config", help="report missing settings, and try the connections")
     args = ap.parse_args(argv)
     handler = logging.StreamHandler()
     handler.setFormatter(CleanFormatter("%(asctime)s %(levelname)s %(message)s"))

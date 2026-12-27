@@ -1,4 +1,6 @@
-"""trawlerr's configuration: one TOML file, with secrets also accepted from the environment."""
+"""trawlerr's configuration: one TOML file, and the environment over it: any setting as
+TRAWLERR__SECTION__KEY (two underscores, as the *arr apps have it), and shorter names for
+the keys."""
 
 import math
 import os
@@ -107,8 +109,8 @@ class Gate:
     admin: str = ""  # the tracker account holder ("" = the first user)
     per_day: int = 5  # most albums sent to Lidarr in 24 hours (0 = no cap)
     per_week: int = 25  # most in 7 days (0 = no cap)
-    size_per_day_gb: float = 15  # nothing more goes once albums grabbed in 24 hours reach this (0 = no budget)
-    size_per_week_gb: float = 60  # likewise for 7 days
+    size_per_day_gb: float = 15.0  # nothing more goes once albums grabbed in 24 hours reach this (0 = no budget)
+    size_per_week_gb: float = 60.0  # likewise for 7 days
     search_timeout_days: int = 14  # give up on an album nothing was found for
     poll_minutes: int = 5  # how often requests sent to Lidarr are followed (and approved ones sent)
     loose_after_upgrade: str = "propose"  # the loose copy once the album is in: propose / remove / keep
@@ -182,6 +184,7 @@ def load(path=None):
                 raise ValueError(f"unknown setting {section}.{key} in {path}")
             check_type(f"{section}.{key}", getattr(target, key), value)
             setattr(target, key, value)
+    from_environment(cfg)
     lc = cfg.lifecycle
     lc.rules = parse_rules(lc.rules, "[[lifecycle.rules]]") if lc.rules else list(DEFAULT_RULES)
     validate(cfg)
@@ -189,6 +192,39 @@ def load(path=None):
         if os.environ.get(env):
             setattr(getattr(cfg, section), key, os.environ[env])
     return cfg
+
+
+def from_environment(cfg, env=None):
+    """TRAWLERR__LIBRARY__BACKEND=folder is [library] backend. An empty one isn't set."""
+    for name, text in sorted((os.environ if env is None else env).items()):
+        parts = name.split("__")
+        if parts[0].upper() != "TRAWLERR" or len(parts) == 1 or not text.strip():
+            continue
+        section, key = [p.lower() for p in parts[1:]] if len(parts) == 3 else ("", "")
+        target = getattr(cfg, section, None) if section != "users" else None
+        if target is None or not hasattr(target, key):
+            raise ValueError(f"{name}: there's no such setting (TRAWLERR__SECTION__KEY, such as TRAWLERR__SLSKD__URL)")
+        default = getattr(target, key)
+        if isinstance(default, dict) or (section, key) == ("lifecycle", "rules"):
+            raise ValueError(f"{name}: this one can only be set in the config file")
+        value = parse(text.strip(), default)
+        check_type(name, default, value)
+        setattr(target, key, value)
+
+
+def parse(text, default):
+    """A setting's text as the kind of value its default is, or as it is if it can't be."""
+    if isinstance(default, bool):
+        return {"true": True, "false": False}.get(text.lower(), text)
+    if isinstance(default, list):
+        return [x.strip() for x in text.split(",") if x.strip()]
+    if isinstance(default, (int, float)):
+        for kind in (int, float):
+            try:
+                return kind(text)
+            except ValueError:
+                pass
+    return text
 
 
 def check_type(name, default, value):
@@ -281,6 +317,7 @@ def problems(cfg):
             out.append(f"library.loose_dir: trawlerr (user {os.getuid()}) can't write to {folder}")
         elif os.path.commonpath([os.path.realpath(folder), downloads]) in (os.path.realpath(folder), downloads):
             out.append("library.loose_dir and slskd.downloads_dir must be separate folders")
+    if not cfg.slskd.api_key:
         out.append("slskd.api_key must be set")
     if not cfg.navidrome.api_key:
         out.append("navidrome.api_key must be set")

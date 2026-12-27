@@ -1,0 +1,94 @@
+# trawlerr, reckonerr and what they need: Navidrome (plays the music) and slskd (Soulseek).
+# How to start it: https://github.com/DaCull/trawlerr#install
+#
+# Everything to fill in is in the .env file next to this one. Any other setting of trawlerr
+# or reckonerr can be added under its `environment:` as TRAWLERR__SECTION__KEY or
+# RECKONERR__SECTION__KEY, or be put in a config file in its data folder.
+#
+# Keep all of this on a private network: it speaks plain HTTP. Only slskd's port 50300 is
+# meant to be reached from the internet.
+name: trawlerr
+
+x-user: &user "${PUID:-1000}:${PGID:-1000}"
+
+services:
+  # You have a Navidrome already? Take this service out, see NAVIDROME_URL in .env, and let
+  # yours read LOOSE_DIR.
+  navidrome:
+    image: deluan/navidrome:${NAVIDROME_VERSION:-0.66.0}
+    container_name: navidrome
+    restart: unless-stopped
+    user: *user
+    environment:
+      TZ: ${TZ:-UTC}
+      ND_MUSICFOLDER: /music
+    ports:
+      - "${NAVIDROME_PORT:-4533}:4533"
+    volumes:
+      - ${DATA_DIR:-./data}/navidrome:/data
+      - ${MUSIC_DIR:?your music folder, in .env}:/music:ro
+      - ${LOOSE_DIR:?the folder for fetched songs, in .env}:/loose:ro
+
+  slskd:
+    image: slskd/slskd:${SLSKD_VERSION:-0.26.2}
+    container_name: slskd
+    restart: unless-stopped
+    user: *user
+    environment:
+      TZ: ${TZ:-UTC}
+      SLSKD_SLSK_USERNAME: ${SOULSEEK_USERNAME:?your Soulseek name, in .env}
+      SLSKD_SLSK_PASSWORD: ${SOULSEEK_PASSWORD:?your Soulseek password, in .env}
+      SLSKD_USERNAME: ${SLSKD_WEB_USERNAME:-slskd}
+      SLSKD_PASSWORD: ${SLSKD_WEB_PASSWORD:?a password for slskd's web page, in .env}
+      SLSKD_API_KEY: role=readwrite;${SLSKD_API_KEY:?see the keys in .env}
+      SLSKD_DOWNLOADS_DIR: /downloads
+      SLSKD_SHARED_DIR: /share
+    ports:
+      - "${SLSKD_PORT:-5030}:5030"
+      - "50300:50300"
+    volumes:
+      - ${DATA_DIR:-./data}/slskd:/app
+      - ${DATA_DIR:-./data}/downloads:/downloads
+      - ${SHARE_DIR:-./data/share}:/share:ro
+
+  trawlerr:
+    image: ghcr.io/dacull/trawlerr:${TRAWLERR_VERSION:-latest}
+    container_name: trawlerr
+    restart: unless-stopped
+    user: *user
+    environment:
+      TZ: ${TZ:-UTC}
+      TRAWLERR_API_KEY: ${TRAWLERR_API_KEY:?see the keys in .env}
+      TRAWLERR_FETCH_API_KEY: ${TRAWLERR_FETCH_API_KEY:?see the keys in .env}
+      TRAWLERR_SLSKD_API_KEY: ${SLSKD_API_KEY}
+      TRAWLERR_NAVIDROME_API_KEY: ${NAVIDROME_API_KEY:-}
+      TRAWLERR_LIDARR_API_KEY: ${LIDARR_API_KEY:-}
+      TRAWLERR__LIDARR__URL: ${LIDARR_URL:-}
+      TRAWLERR__NAVIDROME__URL: ${NAVIDROME_URL:-http://navidrome:4533}
+      TRAWLERR__MUSICBRAINZ__CONTACT: ${MUSICBRAINZ_CONTACT:?your email address, in .env}
+      TRAWLERR__SLSKD__DOWNLOADS_DIR: /downloads
+      TRAWLERR__LIBRARY__BACKEND: folder
+      TRAWLERR__LIBRARY__LOOSE_DIR: /loose
+    ports:
+      - "${TRAWLERR_PORT:-7979}:7979"
+    volumes:
+      - ${DATA_DIR:-./data}/trawlerr:/config
+      - ${DATA_DIR:-./data}/downloads:/downloads
+      - ${LOOSE_DIR}:/loose
+
+  reckonerr:
+    image: ghcr.io/dacull/reckonerr:${RECKONERR_VERSION:-latest}
+    container_name: reckonerr
+    restart: unless-stopped
+    user: *user
+    environment:
+      TZ: ${TZ:-UTC}
+      RECKONERR_TRAWLERR_API_KEY: ${TRAWLERR_FETCH_API_KEY}
+      RECKONERR__NAVIDROME__URL: ${NAVIDROME_URL:-http://navidrome:4533}
+      RECKONERR_USER: ${NAVIDROME_USER:?your Navidrome user name, in .env}
+      RECKONERR_USER_NAVIDROME_API_KEY: ${NAVIDROME_API_KEY:-}
+      RECKONERR_USER_LISTENBRAINZ_USER: ${LISTENBRAINZ_USER:-}
+    ports:
+      - "${RECKONERR_PORT:-7980}:7980"
+    volumes:
+      - ${DATA_DIR:-./data}/reckonerr:/config

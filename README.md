@@ -17,7 +17,7 @@ up, and reports the media server's track ID back.
 trawlerr decides *how* to get a track, never *what* to get: that is the bots'
 job, and bots talk to trawlerr only through its API.
 
-Status: v0.18, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
+Status: v0.19, personal use. Media server: Navidrome. Fetched songs go into a plain folder,
 or stay untouched behind [musefs](https://github.com/DaCull/musefs): see
 [Where the songs go](#where-the-songs-go).
 
@@ -43,6 +43,69 @@ it's one function or the whole design. The places where a mistake would hurt mos
 sign-in and API keys (`auth.py`, `keys.py`, `web.py`), anything that deletes
 files (`library.py`, `lifecycle.py`) and the tracker gate (`gate.py`). Please open an issue or a pull request; blunt is
 fine. For security problems, see [SECURITY.md](SECURITY.md).
+
+## Install
+
+You need Docker with Compose, and a [Soulseek](https://www.slsknet.org) account (a name nobody
+has yet makes one). [compose.yaml](compose/compose.yaml) starts four things: Navidrome, which
+plays your music; slskd, which talks to Soulseek; trawlerr; and
+[reckonerr](https://github.com/DaCull/reckonerr), which makes playlists and asks trawlerr for
+their songs. The images are for x86-64 and ARM.
+
+**1. Get the two files**, in a folder of their own:
+
+```sh
+mkdir trawlerr && cd trawlerr
+curl -fLO https://github.com/DaCull/trawlerr/releases/latest/download/compose.yaml
+curl -fL -o .env https://github.com/DaCull/trawlerr/releases/latest/download/env.example
+chmod 600 .env
+```
+
+**2. Fill in the first part of `.env`**, then let this make up the keys:
+
+```sh
+for k in SLSKD_WEB_PASSWORD SLSKD_API_KEY TRAWLERR_API_KEY TRAWLERR_FETCH_API_KEY; do
+  sed -i "s|^$k=\$|$k=$(openssl rand -hex 24)|" .env
+done
+```
+
+**3. Make the folders**, and the one you gave as `LOOSE_DIR`, as the user in `PUID` (Docker would
+make them too, but as root, and then nothing can write to them):
+
+```sh
+mkdir -p data/navidrome data/slskd data/trawlerr data/reckonerr data/downloads data/share
+```
+
+**4. Start Navidrome and slskd**, and set Navidrome up at `http://<your server>:4533`:
+
+```sh
+docker compose up -d navidrome slskd
+```
+
+- Make your account, with the name you put in `NAVIDROME_USER`.
+- Settings > Libraries: add one called `Loose tracks`, with the path `/loose`.
+- Your name, top right > Players & API keys: make a key, and put it in `.env` as
+  `NAVIDROME_API_KEY`.
+
+**5. Start the rest**, and check it:
+
+```sh
+docker compose up -d
+docker compose exec trawlerr trawlerr check-config
+docker compose exec reckonerr reckonerr check-config
+docker compose exec trawlerr trawlerr set-password       # for trawlerr's web page
+```
+
+trawlerr's web page is on port 7979, reckonerr's on 7980 (sign in with your Navidrome account),
+slskd's on 5030. To try it: `docker compose exec trawlerr trawlerr get "Scott Joplin - Maple Leaf Rag"`.
+Soulseek works much better if port 50300 can be reached from outside: forward that one in your
+router, and none of the others.
+
+**To update**: `docker compose pull && docker compose up -d`. What changed is in
+[CHANGELOG.md](CHANGELOG.md).
+
+You run Navidrome, slskd or Lidarr already? Take what you have out of `compose.yaml`; the comments
+there and in `.env` say what to set instead. trawlerr has to see slskd's downloads folder.
 
 ## How a track is chosen
 
@@ -398,6 +461,13 @@ In a container: `docker exec trawlerr trawlerr get "Artist - Title"` (with
 
 See [config.example.toml](config.example.toml). The config lives at
 `/config/trawlerr.toml` (or `$TRAWLERR_CONFIG`); keep it `chmod 600`.
+
+It's optional: every setting but the lists of rules and users can also come from the
+environment, as `TRAWLERR__SECTION__KEY` (two underscores, as in the *arr apps), and then wins
+over the file: `TRAWLERR__GATE__PER_DAY=3` is `per_day = 3` under `[gate]`. A list is written
+with commas. The keys have shorter names too, such as `TRAWLERR_API_KEY`.
+
+`trawlerr check-config` says what's missing, and tries each connection.
 
 Set the container's time zone (`TZ=Europe/Berlin`, say, under `environment:` in
 compose) so the times in trawlerr's log and command-line output are local; the web

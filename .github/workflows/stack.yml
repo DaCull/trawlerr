@@ -1,0 +1,38 @@
+# The whole set from compose/, with the real Navidrome and slskd: started and set up as the
+# README says. reckonerr's workflows use it too.
+name: stack
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      trawlerr_ref:
+        type: string
+        default: main
+      reckonerr_ref:
+        type: string
+        default: main
+permissions:
+  contents: read
+jobs:
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: DaCull/trawlerr
+          ref: ${{ inputs.trawlerr_ref || github.sha }}
+          path: trawlerr
+      - uses: actions/checkout@v7
+        with:
+          repository: DaCull/reckonerr
+          ref: ${{ inputs.reckonerr_ref || 'main' }}
+          path: reckonerr
+      - run: docker build -t ghcr.io/dacull/trawlerr:test trawlerr
+      - run: docker build -t ghcr.io/dacull/reckonerr:test reckonerr
+      - run: trawlerr/compose/test.sh
+        env:
+          TRAWLERR_VERSION: test
+          RECKONERR_VERSION: test
