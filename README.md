@@ -21,11 +21,11 @@ love earn their whole album, the ones you never play are cleaned up.
 library. What it fetches goes into a separate library, and that's the only place it can remove
 songs from. By default even that waits for you to say so.
 
-**It's careful with private trackers.** Single songs only ever come from Soulseek. A tracker comes
-into it for whole albums, by way of Lidarr, and the defaults are there to protect your ratio and your
-account: each album waits for your approval, no more than 5 a day and 25 a week are sent, nor much
-more than 15 GB a day and 60 GB a week, and the bots that ask for songs can't approve anything.
-trawlerr doesn't know your ratio or your trackers' rules, so set the caps to suit them.
+**You control what comes from your trackers.** Single songs only ever come from Soulseek. A tracker
+comes into it for whole albums, by way of Lidarr, and you decide how many albums and how much data
+that may be, with defaults of 5 albums and 15 GB a day, and 25 albums and 60 GB a week. Each album
+also waits for your approval unless you turn that off, and the bots that ask for songs can't approve
+anything. trawlerr doesn't know your ratio or your trackers' rules, so set the limits to suit them.
 
 trawlerr decides *how* to get a song, never *what* to get. That's up to whatever asks it, such as
 [reckonerr](https://github.com/DaCull/reckonerr), which makes playlists and radios.
