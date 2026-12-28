@@ -18,9 +18,9 @@ class Navidrome:
         other.base, other.key, other.scan_wait_s = self.base, api_key, self.scan_wait_s
         return other
 
-    def _call(self, method, **params):
+    def _call(self, method, _timeout=60, _retries=2, **params):
         url = with_query(f"{self.base}/{method}", apiKey=self.key, v="1.16.1", c="trawlerr", f="json", **params)
-        data = (http_json("GET", url, retries=2) or {}).get("subsonic-response", {})
+        data = (http_json("GET", url, timeout=_timeout, retries=_retries) or {}).get("subsonic-response", {})
         if data.get("status") != "ok":
             raise RuntimeError(f"Navidrome {method} failed: {data.get('error')}")
         return data

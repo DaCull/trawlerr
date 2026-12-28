@@ -30,7 +30,7 @@ def _no_constant(name):
 
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
-        server_version = f"trawlerr/{__version__}"
+        server_version, sys_version = "trawlerr", ""
         timeout = 30  # seconds a connection may sit without sending: idle ones don't pile up
 
         def log_message(self, fmt, *args):
@@ -40,6 +40,8 @@ def make_handler(app):
         def _body(self, limit=100_000):
             """The JSON body, always an object; TooLarge (413, connection closed) past
             `limit` bytes, so nothing is left half-read on a kept-alive connection."""
+            if self.headers.get("Transfer-Encoding"):  # its length couldn't be told
+                raise BadRequest("send the body with a Content-Length")
             given = (self.headers.get("Content-Length") or "0").strip()
             if not (given.isascii() and given.isdigit()):  # -1 would read until the client hangs up
                 raise BadRequest("bad Content-Length")
@@ -55,6 +57,7 @@ def make_handler(app):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
@@ -334,4 +337,6 @@ def make_handler(app):
 def serve(app, host, port):
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     log.info("trawlerr %s listening on %s:%s", __version__, host, port)
+    if web.open_to_local(app.cfg):
+        log.warning("%s", web.OPEN_TO_LOCAL)
     return httpd

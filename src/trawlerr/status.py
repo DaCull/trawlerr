@@ -10,11 +10,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
-from . import __version__
+from . import __version__, web
 
 log = logging.getLogger(__name__)
 
 CHECK_TIMEOUT_S = 6.0
+COUNT_AGE_S = 300.0  # the page looks every half minute, and listing a big folder takes a while
 
 
 def _slskd(app: Any) -> dict[str, str]:
@@ -26,7 +27,7 @@ def _slskd(app: Any) -> dict[str, str]:
 
 
 def _navidrome(app: Any) -> dict[str, str]:
-    data = app.navidrome._call("ping")
+    data = app.navidrome._call("ping", _timeout=5, _retries=0)
     counts = app.lifecycle.library_counts()
     libs = ", ".join(f"{name} {n:,} songs" for name, n in counts) or "no songs read yet"
     return {"state": "ok", "detail": f"{data.get('serverVersion') or data.get('version', '')} · {libs}".strip(" ·")}
@@ -35,7 +36,7 @@ def _navidrome(app: Any) -> dict[str, str]:
 def _lidarr(app: Any) -> dict[str, str]:
     if not app.gate.lidarr:
         return {"state": "off", "detail": "not set up: album requests are only collected"}
-    data = app.gate.lidarr._get("/system/status") or {}
+    data = app.gate.lidarr._get("/system/status", _timeout=5, _retries=0) or {}
     return {"state": "ok", "detail": f"{app.cfg.lidarr.url} · Lidarr {data.get('version', '')}".strip()}
 
 
@@ -50,7 +51,7 @@ def _musicbrainz(app: Any) -> dict[str, str]:
 
 
 def _loose(app: Any) -> dict[str, str]:
-    n = len(app.library.loose_tracks())
+    n = len(app.library.loose_tracks(COUNT_AGE_S))
     return {"state": "ok", "detail": f"{n:,} track" + ("" if n == 1 else "s")}
 
 
@@ -63,10 +64,15 @@ CHECKS = [
 ]
 
 
+def _sign_in(app: Any) -> dict[str, str]:
+    return {"state": "warn", "detail": web.OPEN_TO_LOCAL}
+
+
 def health(app: Any) -> list[dict[str, str]]:
     """Every check, run side by side; one that doesn't answer in time says so."""
-    pool = ThreadPoolExecutor(max_workers=len(CHECKS), thread_name_prefix="health")
-    futures = {name: pool.submit(fn, app) for name, fn in CHECKS}
+    pool = ThreadPoolExecutor(max_workers=len(CHECKS) + 1, thread_name_prefix="health")
+    checks = [*CHECKS, *([("Sign-in", _sign_in)] if web.open_to_local(app.cfg) else [])]
+    futures = {name: pool.submit(fn, app) for name, fn in checks}
     wait(futures.values(), timeout=CHECK_TIMEOUT_S)
     out = []
     for name, fut in futures.items():

@@ -16,8 +16,8 @@ releases (0.x): there are no backported fixes.
 
 - **The admin key and the web UI** control everything, including approving album
   downloads onto the tracker account and deleting files in the loose library. Give
-  bots the fetch key (`[server] fetch_api_key`), which can only read, ask for
-  tracks and answer their reviews. Rejecting a wrong download deletes that file, so a
+  bots the fetch key (`[server] fetch_api_key`), which can only ask for
+  tracks, answer their reviews and look songs up. Rejecting a wrong download deletes that file, so a
   bot can't once someone has starred it or rated it 4 or 5. A key limited to some
   users sees only its own requests, and can't act for anyone else.
 - **The web UI** uses a password stored hashed (PBKDF2) in trawlerr's database,

@@ -21,7 +21,7 @@ KEY = "k" * 20
 
 
 class Lib:
-    def loose_tracks(self):
+    def loose_tracks(self, max_age=0):
         return [{"path": "/dl/a.mp3", "title": "Night Drive", "artist": "Example Band", "mbid": ""}]
 
 

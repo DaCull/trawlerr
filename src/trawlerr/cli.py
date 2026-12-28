@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from . import __version__, config
+from . import __version__, config, web
 
 # control characters (but tab and new line): file and user names come from strangers on
 # Soulseek, and escape codes in one could rewrite what the terminal shows
@@ -419,6 +419,8 @@ def cmd_check_config(cfg, _args):
     if missing:
         print("config incomplete")
         return 1
+    if web.open_to_local(cfg):
+        print("warning:", web.OPEN_TO_LOCAL)
     failed = 0
     for name, check in connections(cfg):
         try:

@@ -1,5 +1,17 @@
 # What's new in trawlerr
 
+## 0.22.0 (2026-12-28)
+
+- The bots' fetch key no longer reads the queue, the history, the albums, file paths or what
+  people play: only its requests and what it needs to make them. reckonerr needs nothing more. A
+  bot that reads those needs an admin key.
+- A file is only ever deleted if it's certain that it's in the downloads folder. (Nothing was
+  deleted elsewhere before; now it can't happen by a mistake in the settings either.)
+- `[web] local_no_auth` gets a warning: in the log, in `check-config` and on the Status page.
+- Behind a reverse proxy with TLS, the sign-in cookie is only sent over TLS. Answers aren't kept
+  by caches in between.
+- The Status page is lighter on a big library, and on a service that doesn't answer.
+
 ## 0.21.0 (2026-12-26)
 
 - Silent files aren't taken for songs: some people share them under real names, with the right

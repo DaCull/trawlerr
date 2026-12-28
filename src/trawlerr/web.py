@@ -97,7 +97,15 @@ def who(handler: Any, app: Any, query: dict[str, list[str]]) -> tuple[str | None
 # account, removing files, unblocking, retagging, tasks, settings) needs the admin
 # key or someone signed in.
 FETCH_POSTS = (re.compile(r"/api/v1/requests"), re.compile(r"/api/v1/requests/[0-9a-f]+/tracks/[0-9]+"))
-ADMIN_ONLY_GETS = ("/api/v1/system/report", "/api/v1/system/settings", "/api/v1/keys", "/api/v1/settings")
+FETCH_GETS = re.compile(r"/api/v1/(requests/[0-9a-f]+|library/check|recordings|lifecycle/blocks)")
+OPEN_TO_LOCAL = (
+    "[web] local_no_auth is on: every device on your network can approve albums and delete fetched songs "
+    "without signing in"
+)
+
+
+def open_to_local(cfg: Any) -> bool:
+    return bool(cfg.web.enabled and cfg.web.local_no_auth)
 
 
 def is_admin(how: str) -> bool:
@@ -118,12 +126,12 @@ def may_manage(how: str) -> bool:
 # What a key limited to some users may read: nothing that shows other users' requests,
 # plays or ratings. (The route checks that a request is its own, and that it names one
 # of its users.)
-LIMITED_GETS = re.compile(r"/api/v1/(requests/[0-9a-f]+|library/check|recordings|lifecycle/blocks)")
+LIMITED_GETS = FETCH_GETS
 
 
 def fetch_may(method: str, path: str) -> bool:
     if method == "GET":
-        return path not in ADMIN_ONLY_GETS
+        return bool(FETCH_GETS.fullmatch(path))  # a new route is closed to bots until it's named there
     return method == "POST" and any(p.fullmatch(path) for p in FETCH_POSTS)
 
 
@@ -154,8 +162,10 @@ def serve_static(handler: Any, app: Any, path: str) -> None:
     handler.wfile.write(body)
 
 
-def _cookie(token: str, max_age: int) -> str:
-    return f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+def _cookie(handler: Any, token: str, max_age: int) -> str:
+    # behind a reverse proxy with TLS the browser must never send it in the clear
+    secure = "; Secure" if (handler.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https" else ""
+    return f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
 
 
 def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, list[str]]) -> None:
@@ -191,7 +201,7 @@ def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, 
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(payload)))
-        handler.send_header("Set-Cookie", _cookie(token, int(app.auth.session_s)))
+        handler.send_header("Set-Cookie", _cookie(handler, token, int(app.auth.session_s)))
         handler.end_headers()
         handler.wfile.write(payload)
         return
@@ -201,7 +211,7 @@ def auth_route(handler: Any, app: Any, method: str, path: str, query: dict[str, 
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", "2")
-        handler.send_header("Set-Cookie", _cookie("", 0))
+        handler.send_header("Set-Cookie", _cookie(handler, "", 0))
         handler.end_headers()
         handler.wfile.write(payload)
         return

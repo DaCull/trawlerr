@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 
 from . import matcher
+from .library import inside
 from .musicbrainz import Recording
 from .util import HttpError, StoredStateError, bare_title, norm, revive
 
@@ -754,11 +755,14 @@ class Acquirer:
             log.info("stopping a download from %s failed: %s", cand.username, e)
 
     def _discard(self, path):
+        keep = getattr(self.slskd, "downloads_dir", None)
+        if not keep or not inside(path, keep):  # only ever slskd's own downloads
+            log.warning("a file outside the downloads folder wasn't deleted: %s", path)
+            return
         try:
             os.remove(path)
             folder = os.path.dirname(path)
-            keep = getattr(self.slskd, "downloads_dir", None)
-            if not keep or os.path.realpath(folder) != os.path.realpath(keep):
+            if os.path.realpath(folder) != os.path.realpath(keep):
                 os.rmdir(folder)  # only if that left it empty
         except OSError:
             pass

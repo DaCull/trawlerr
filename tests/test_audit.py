@@ -647,7 +647,7 @@ class LidarrServer:
         self.albums, self.queue, self.calls, self.fail, self.after = {}, [], [], {}, True
         monkeypatch.setattr("trawlerr.lidarr.http_json", self)
 
-    def __call__(self, method, url, *, headers=None, body=None, retries=0):
+    def __call__(self, method, url, *, headers=None, body=None, retries=0, timeout=60):
         path, _, query = url.split("/api/v1", 1)[1].partition("?")
         call = f"{method} {path}"
         self.calls.append((call, retries))

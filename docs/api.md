@@ -3,9 +3,11 @@
 Every route except `/api/v1/health` needs the `X-Api-Key` header (or `?apikey=`), or a web UI session (whose changes must also send the header `X-Trawlerr-Request: 1`).
 
 There are two keys. `[server] api_key` is the admin key: it can do everything.
-`[server] fetch_api_key` (optional) is for bots: it can read anything except the
-settings, ask for tracks (`POST /api/v1/requests`) and answer them (`POST
-/api/v1/requests/{id}/tracks/{n}`, including rejecting a wrong download).
+`[server] fetch_api_key` (optional) is for bots: it can ask for tracks
+(`POST /api/v1/requests`), follow and answer them (`/api/v1/requests/{id}`, including
+rejecting a wrong download), and look things up (`/library/check`, `/recordings`,
+`/lifecycle/blocks`). Everything else, such as the queue, the history, the albums and who
+plays what, answers `403` to it.
 Approving albums onto the tracker account, removing files, unblocking, attaching
 recordings, reading signals and running tasks answer `403` to it. Give bots the
 fetch key, so a bot can never get past the tracker gate.

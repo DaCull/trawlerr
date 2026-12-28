@@ -103,11 +103,12 @@ class FolderLibrary:
             return {}
         return {k: str(audio[k][0]) for k in READ if audio.get(k)}
 
-    def loose_tracks(self):
-        """Every song trawlerr put here: [{path, title, artist, mbid}]."""
+    def loose_tracks(self, max_age=0):
+        """Every song trawlerr put here: [{path, title, artist, mbid}]. max_age: how many
+        seconds old the list may be."""
         return [
             {"path": p, "title": t.get("title", ""), "artist": t.get("artist", ""), "mbid": t.get(READ[2], "")}
-            for p, t in self._files().items()
+            for p, t in self._files(max_age).items()
             if t.get(MARK) == MARK_VALUE
         ]
 

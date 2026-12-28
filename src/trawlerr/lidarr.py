@@ -25,8 +25,10 @@ class Lidarr:
         self.cfg = cfg
         self.changes = 0  # changes Lidarr made, or may have made
 
-    def _get(self, path, **params):
-        return http_json("GET", with_query(self.base + path, **params), headers=self.headers, retries=2)
+    def _get(self, path, _timeout=60, _retries=2, **params):
+        return http_json(
+            "GET", with_query(self.base + path, **params), headers=self.headers, timeout=_timeout, retries=_retries
+        )
 
     def _send(self, method, path, body):
         """Ask for a change, once: repeated after an unclear answer, a "no, it's there

@@ -1,16 +1,22 @@
 """Guards added after the 0.8.0 review: request limits, identities, paths, stuck work."""
 
+import inspect
 import json
 import logging
 import os
+import re
 import socket
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from test_web import KEY, req, web  # noqa: F401 - fixture
 
-from trawlerr.config import Config
+from trawlerr import api, status
+from trawlerr.acquire import Acquirer
+from trawlerr.config import Config, Library
 from trawlerr.jobs import Jobs
+from trawlerr.library import MusefsLibrary
 from trawlerr.slskd import Slskd
 
 
@@ -123,9 +129,8 @@ def test_the_fetch_key_asks_and_answers_but_decides_nothing_else(web):  # noqa: 
     app, base = web
     app.cfg.server.fetch_api_key = FETCH
     bot, admin = {"X-Api-Key": FETCH}, {"X-Api-Key": KEY}
-    # allowed: reading, asking, answering
-    assert req(base, "/api/v1/queue", headers=bot)[0] == 200
-    assert req(base, "/api/v1/albums", headers=bot)[0] == 200
+    # allowed: asking, answering, looking songs up
+    assert req(base, "/api/v1/library/check?artist=A&title=T", headers=bot)[0] != 403
     status, _, body = req(base, "/api/v1/requests", "POST", {"tracks": [{"mbid": "x" * 36}]}, bot)
     assert status in (202, 400)  # reached the route
     assert req(base, "/api/v1/requests/abc/tracks/1", "POST", {"action": "cancel"}, bot)[0] == 404  # reached it
@@ -143,6 +148,12 @@ def test_the_fetch_key_asks_and_answers_but_decides_nothing_else(web):  # noqa: 
         status, _, out = req(base, path, method, body, bot)
         assert status == 403 and b"admin key" in out, path
     assert req(base, "/api/v1/system/settings", headers=admin)[0] == 200  # the admin key still can
+    # every route that reads is closed to a bot, unless it's one of these
+    source = inspect.getsource(api.make_handler)
+    reads = set(re.findall(r'method == "GET" and path == "(/api/v1/[^"]+)"', source)) - {"/api/v1/health"}
+    assert len(reads) > 12
+    may = {path for path in reads if req(base, path, headers=bot)[0] != 403}
+    assert may == {"/api/v1/library/check", "/api/v1/recordings", "/api/v1/lifecycle/blocks"}
     app.cfg.server.fetch_api_key = ""
     assert req(base, "/api/v1/queue", headers=bot)[0] == 401  # no fetch key set: it's just wrong
 
@@ -269,3 +280,44 @@ def test_fetched_paths_are_kept_in_their_own_table(tmp_path):
     assert jobs.song_ids_by_path() == {"/dl/a.flac": "n2"}  # the newest fetch of a path wins; misses don't count
     plan = jobs._query("EXPLAIN QUERY PLAN SELECT * FROM items WHERE state = 'fetched' AND updated >= 0")
     assert any("items_state_updated" in r["detail"] for r in plan)
+
+
+def test_deleting_needs_to_know_where(tmp_path):
+    song, inside = tmp_path / "mine.flac", tmp_path / "downloads" / "them" / "a.flac"
+    inside.parent.mkdir(parents=True)
+    for f in (song, inside):
+        f.write_text("x")
+    library = MusefsLibrary(Library(loose_db=str(tmp_path / "l.db"), other_dbs=[]))
+    with pytest.raises(RuntimeError, match="isn't known"):
+        library.unregister(str(song))
+    one = Acquirer.__new__(Acquirer)
+    for where in (None, str(tmp_path / "downloads")):
+        one.slskd = SimpleNamespace(downloads_dir=where)
+        one._discard(str(song))
+        assert song.exists()
+    one._discard(str(inside))
+    assert not inside.parent.exists() and song.exists()
+
+
+def test_what_goes_out_with_an_answer(web):  # noqa: F811
+    app, base = web
+    app.auth.set_password("me", "a long enough password")
+    head = req(base, "/api/v1/queue", headers={"X-Api-Key": KEY})[1]
+    assert head["Cache-Control"] == "no-store" and head["Server"].strip() == "trawlerr"
+    login = {"username": app.auth.username(), "password": "a long enough password"}
+    ours = {"X-Trawlerr-Request": "1"}
+    assert "Secure" not in req(base, "/api/v1/login", "POST", login, ours)[1]["Set-Cookie"]
+    tls = ours | {"X-Forwarded-Proto": "https"}
+    assert req(base, "/api/v1/login", "POST", login, tls)[1]["Set-Cookie"].endswith("; Secure")
+    odd = {"X-Api-Key": KEY, "Transfer-Encoding": "chunked"}
+    assert req(base, "/api/v1/requests", "POST", {}, odd)[0] == 400
+
+
+def test_open_to_the_network_is_said(web, caplog):  # noqa: F811
+    app, _ = web
+    assert "Sign-in" not in [c["name"] for c in status.health(app)]
+    app.cfg.web.local_no_auth = True
+    (said,) = [c for c in status.health(app) if c["name"] == "Sign-in"]
+    assert said["state"] == "warn" and "without signing in" in said["detail"]
+    api.serve(app, "127.0.0.1", 0).server_close()
+    assert "local_no_auth is on" in caplog.text

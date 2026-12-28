@@ -30,7 +30,7 @@ anything. trawlerr doesn't know your ratio or your trackers' rules, so set the l
 trawlerr decides *how* to get a song, never *what* to get. That's up to whatever asks it, such as
 [reckonerr](https://github.com/DaCull/reckonerr), which makes playlists and radios.
 
-Status: v0.21, personal use. Navidrome is the only media server it works with. Lidarr is optional.
+Status: v0.22, personal use. Navidrome is the only media server it works with. Lidarr is optional.
 
 **Keep trawlerr on a private network.** It speaks plain HTTP, and its admin key and sign-in can
 delete files and send albums to a tracker account (see [SECURITY.md](SECURITY.md)).

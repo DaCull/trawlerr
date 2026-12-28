@@ -141,7 +141,7 @@ class MusefsLibrary:
                 conn.close()
         return None
 
-    def loose_tracks(self):
+    def loose_tracks(self, max_age=0):
         """Every track in the loose store: [{path, title, artist, mbid}]."""
         if not os.path.exists(self.loose_db):
             return []
@@ -260,7 +260,9 @@ class MusefsLibrary:
         from musefs_common import paths, store
 
         root = self.downloads_dir or keep_dir
-        if root and not inside(path, root):
+        if not root:  # nothing says which files are trawlerr's own: then none are deleted
+            raise RuntimeError("the downloads folder isn't known, so nothing is removed")
+        if not inside(path, root):
             raise RuntimeError(f"{path} isn't in the downloads folder ({root}): remove it yourself if it should go")
         with _register_lock:
             conn = store.connect(self.loose_db)
@@ -276,7 +278,7 @@ class MusefsLibrary:
             finally:
                 conn.close()
         folder = os.path.dirname(path)
-        if root and os.path.realpath(folder) == os.path.realpath(root):
+        if os.path.realpath(folder) == os.path.realpath(root):
             return
         try:
             os.rmdir(folder)  # only if that left it empty
