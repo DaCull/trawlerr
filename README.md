@@ -158,7 +158,9 @@ counts and kinds of errors, and no songs, people, file names, addresses or keys.
 
 ## Similar projects
 
-If trawlerr isn't what you need, one of these may be: [Aurral](https://github.com/lklynet/aurral),
+I started trawlerr, and then reckonerr, because none of the other projects in this space did quite
+what I was looking for. One of them may well suit you better:
+[Aurral](https://github.com/lklynet/aurral),
 [DroppedNeedle](https://github.com/HabiRabbu/DroppedNeedle),
 [Explo](https://github.com/LumePart/Explo), [Octo](https://github.com/winters27/octo),
 [Soulbeet](https://github.com/terry90/soulbeet) and
